@@ -32,9 +32,20 @@ export function timeoutRecovery(job) {
   return {
     requires_user_confirmation: true,
     suggested_timeout: suggested,
-    continue: hasConv ? `cospan-local continue --id ${job.id} --timeout ${suggested} --prompt "Continue"` : null,
-    restart: `cospan-local restart ${job.id} --timeout ${suggested}`,
+    continue: hasConv ? `cospan-local continue --id ${job.id} --wait --timeout ${suggested} --prompt "Continue"` : null,
+    restart: `cospan-local restart ${job.id} --wait --timeout ${suggested}`,
   };
+}
+
+export function buildCrashHint(job, status, logBytes) {
+  if (status !== 'crashed') return null;
+  if (!job.worker_started_at && (logBytes === 0 || logBytes === null)) {
+    return (
+      'Detached worker terminated before initialization (common on Windows when the parent shell exits inside a Job Object). ' +
+      'Use `cospan-local run --to ...` or `cospan-local send --wait --to ...` so the worker runs inside the active command lifecycle.'
+    );
+  }
+  return 'Worker process exited unexpectedly before writing a final status. Inspect log_file or rerun with `cospan-local restart <job-id> --wait`.';
 }
 
 export function diagnosticPacket(job) {
@@ -42,26 +53,31 @@ export function diagnosticPacket(job) {
   try {
     logBytes = fs.statSync(job.log_file).size;
   } catch {}
+  const status = liveJobStatus(job);
+  const hint = buildCrashHint(job, status, logBytes);
   return {
     job_id: job.id,
     target: job.target,
+    profile_id: job.profile_id || null,
     task_type: job.task_type || null,
     plan_id: job.plan_id || null,
     subtask_id: job.subtask_id || null,
     readonly: Boolean(job.readonly),
     cwd: job.cwd || process.cwd(),
-    status: liveJobStatus(job),
+    status,
     started_at: job.started_at,
+    worker_started_at: job.worker_started_at || null,
     finished_at: job.finished_at || null,
     pid: job.pid,
     log_bytes: logBytes,
-    result_exists: fs.existsSync(job.result_file),
+    result_exists: Boolean(job.result_file && fs.existsSync(job.result_file)),
     log_file: job.log_file,
     events_file: job.events_file || null,
     conversation_id: job.conversation_id || null,
     model: job.model || null,
     effort: job.effort || null,
     speed: job.speed || 'standard',
+    ...(hint ? { hint } : {}),
     ...(job.native ? { native: job.native } : {}),
     recovery: isTimeoutReason(job.reason) ? timeoutRecovery(job) : null,
   };

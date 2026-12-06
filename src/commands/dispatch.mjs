@@ -12,14 +12,34 @@ import {
   DEFAULT_ASK_TIMEOUT,
   die,
   durationToMs,
+  JOB_EXIT_CODES,
   pickExplicitPermission,
   pickExplicitSpeed,
   readTaskPrompt,
+  resolveCommandCwd,
   validatePermissionsFlags,
   validateSendTimeout,
 } from '../cli-args.mjs';
+import { renderJobResponse } from '../job-diagnostics.mjs';
 import { liveJobStatus, loadState, repoRoot, resolveJob } from '../job-store.mjs';
-import { launchDetachedJob } from '../job-worker.mjs';
+import { launchDetachedJob, runJobInline } from '../job-worker.mjs';
+import { readTextRetry } from '../state-lock.mjs';
+
+function formatJobStartLine(record) {
+  const access = record.readonly ? 'readonly' : 'writable';
+  const targetTag = record.profile_id ? `${record.target}:${record.profile_id}` : record.target;
+  const extras = [
+    record.task_type ? `type=${record.task_type}` : null,
+    `target=${targetTag}`,
+    `access=${access}`,
+    `model=${record.model || 'default'}`,
+    record.effort ? `effort=${record.effort}` : null,
+    record.speed && record.speed !== 'standard' ? `speed=${record.speed}` : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return `Job ${record.id} started (${extras}).`;
+}
 
 function printJobStarted(record, asJson = false) {
   if (asJson) {
@@ -44,29 +64,58 @@ function printJobStarted(record, asJson = false) {
     return;
   }
 
-  const access = record.readonly ? 'readonly' : 'writable';
-  const targetTag = record.profile_id ? `${record.target}:${record.profile_id}` : record.target;
-  const extras = [
-    record.task_type ? `type=${record.task_type}` : null,
-    `target=${targetTag}`,
-    `access=${access}`,
-    `model=${record.model || 'default'}`,
-    record.effort ? `effort=${record.effort}` : null,
-    record.speed && record.speed !== 'standard' ? `speed=${record.speed}` : null,
-  ]
-    .filter(Boolean)
-    .join(', ');
-  process.stdout.write(
-    `Job ${record.id} started (${extras}).\nCollect with: cospan-local wait ${record.id}\n`
-  );
+  process.stdout.write(`${formatJobStartLine(record)}\nCollect with: cospan-local wait ${record.id}\n`);
 }
 
-export function cmdSend(opts) {
-  if (!opts.to) die('requires `--to <codex|dsh|claude|agy>`');
+function printInlineJobFinished(job, root, asJson = false) {
+  const status = liveJobStatus(job);
+  if (asJson) {
+    let resultText = '';
+    if (job.result_file && fs.existsSync(job.result_file)) {
+      try {
+        resultText = readTextRetry(job.result_file);
+      } catch {}
+    }
+    process.stdout.write(
+      JSON.stringify(
+        {
+          job_id: job.id,
+          target: job.target,
+          profile_id: job.profile_id || null,
+          task_type: job.task_type || null,
+          plan_id: job.plan_id || null,
+          subtask_id: job.subtask_id || null,
+          status,
+          reason: job.reason || null,
+          warnings: Boolean(job.warnings),
+          readonly: Boolean(job.readonly),
+          permissions: job.permissions || 'unrestricted',
+          model: job.model || null,
+          effort: job.effort || null,
+          speed: job.speed || 'standard',
+          conversation_id: job.conversation_id || null,
+          started_at: job.started_at || null,
+          finished_at: job.finished_at || null,
+          result_file: job.result_file || null,
+          result_text: resultText,
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    process.exitCode = JOB_EXIT_CODES[status] ?? 1;
+    return;
+  }
+  renderJobResponse(job, { root });
+}
+
+export async function cmdSend(opts) {
+  if (!opts.to) die('requires `--to <codex[:profile]|dsh|claude|agy>`');
   validatePermissionsFlags(opts);
   const prompt = readTaskPrompt(opts);
   const timeout = validateSendTimeout(opts.timeout);
-  const root = repoRoot(process.cwd());
+  const cwd = resolveCommandCwd(opts);
+  const root = repoRoot(cwd);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath: opts.config });
   const profile = resolveHarnessProfile(opts.to, {
     profileId: opts.profile || null,
@@ -77,11 +126,17 @@ export function cmdSend(opts) {
     overrideSpeed: pickExplicitSpeed(opts),
     overrideReadonly: opts.readonly ? true : false,
   });
+  if (!profile.enabled && !opts.force) {
+    const label = profile.profile_id ? `${profile.harness}:${profile.profile_id}` : profile.harness;
+    die(
+      `target "${label}" is disabled in cospan-local config (enable it in the Cospan Local panel or pass --force)`
+    );
+  }
   const permissions = resolveEffectivePermissions(config, profile.harness, {
     restricted: Boolean(opts.restricted),
     unrestricted: Boolean(opts.unrestricted),
   });
-  const record = launchDetachedJob({
+  const jobOpts = {
     target: profile.harness,
     profileId: profile.profile_id || null,
     prompt,
@@ -97,18 +152,51 @@ export function cmdSend(opts) {
     planId: opts.plan || null,
     subtaskId: opts.subtask || null,
     title: opts.title || null,
-    cwd: process.cwd(),
-  });
+    cwd,
+  };
 
+  if (opts.wait) {
+    const { job, root: jobRoot } = await runJobInline(jobOpts, {
+      onStarted: (record) => {
+        if (!opts.json) process.stderr.write(`[cospan-local] ${formatJobStartLine(record)}\n`);
+      },
+    });
+    printInlineJobFinished(job, jobRoot, Boolean(opts.json));
+    return;
+  }
+
+  const record = launchDetachedJob(jobOpts);
   printJobStarted(record, Boolean(opts.json));
+}
+
+export async function cmdRun(opts) {
+  return cmdSend({ ...opts, wait: true });
 }
 
 export const cmdDispatch = cmdSend;
 
 export function cmdAsk(opts) {
-  if (!opts.to) die('`ask` requires `--to <codex|dsh|claude|agy>`');
+  if (!opts.to) die('`ask` requires `--to <codex[:profile]|dsh|claude|agy>`');
   validatePermissionsFlags(opts);
-  const driver = getDriver(opts.to);
+  const cwd = resolveCommandCwd(opts);
+  const workspace = repoRoot(cwd);
+  const { config } = loadEffectiveConfig({ workspaceRoot: workspace, explicitConfigPath: opts.config });
+  const profile = resolveHarnessProfile(opts.to, {
+    profileId: opts.profile || null,
+    config,
+    workspaceRoot: workspace,
+    overrideModel: opts.model,
+    overrideEffort: opts.effort,
+    overrideSpeed: pickExplicitSpeed(opts),
+    overrideReadonly: true,
+  });
+  if (!profile.enabled && !opts.force) {
+    const label = profile.profile_id ? `${profile.harness}:${profile.profile_id}` : profile.harness;
+    die(
+      `target "${label}" is disabled in cospan-local config (enable it in the Cospan Local panel or pass --force)`
+    );
+  }
+  const driver = getDriver(profile.harness);
   const binary = resolveTargetBinary(driver.id);
   if (!binary) die(`target CLI "${driver.id}" is not installed.\n${driver.installHint || ''}`);
 
@@ -117,17 +205,15 @@ export function cmdAsk(opts) {
   const timeoutMs = durationToMs(timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) die(`invalid --timeout "${timeout}"`);
 
-  const workspace = repoRoot(process.cwd());
-  const { config } = loadEffectiveConfig({ workspaceRoot: workspace, explicitConfigPath: opts.config });
   const permissions = resolveEffectivePermissions(config, driver.id, {
     restricted: Boolean(opts.restricted),
     unrestricted: Boolean(opts.unrestricted),
   });
   const resolvedCfg = driver.resolveConfig({
     kind: 'ask',
-    model: opts.model,
-    effort: opts.effort,
-    speed: pickExplicitSpeed(opts),
+    model: profile.model || opts.model,
+    effort: opts.effort !== undefined ? opts.effort : profile.profile_id ? profile.effort : undefined,
+    speed: pickExplicitSpeed(opts) ?? (profile.profile_id ? profile.speed : undefined),
     config,
   });
   const inv = driver.buildInvocation({
@@ -163,13 +249,13 @@ export function cmdAsk(opts) {
   process.stdout.write((parsed.response || '').trimEnd() + '\n');
 }
 
-export function cmdContinue(opts) {
+export async function cmdContinue(opts) {
   validatePermissionsFlags(opts);
-  const root = repoRoot();
+  const root = repoRoot(resolveCommandCwd(opts));
   let prev;
   let jobRoot = root;
   if (opts.last) {
-    const targetFilter = opts.to ? String(opts.to).toLowerCase() : null;
+    const targetFilter = opts.to ? String(opts.to).split(':')[0].toLowerCase() : null;
     const jobs = loadState(root).jobs || [];
     prev = [...jobs]
       .reverse()
@@ -190,13 +276,14 @@ export function cmdContinue(opts) {
   if (liveJobStatus(prev) === 'running') die(`job ${prev.id} is still running`);
   if (!prev.conversation_id) die(`job ${prev.id} has no recorded session ID to continue`);
 
-  const targetCwd = prev.cwd || jobRoot || process.cwd();
+  const targetCwd = prev.cwd || jobRoot || resolveCommandCwd(opts);
   if (!fs.existsSync(targetCwd)) die(`recorded working directory "${targetCwd}" no longer exists`);
 
   const prompt = readTaskPrompt(opts);
   const timeout = validateSendTimeout(opts.timeout || prev.timeout);
-  const record = launchDetachedJob({
+  const jobOpts = {
     target: prev.target,
+    profileId: prev.profile_id || null,
     prompt,
     readonly: opts.readonly ? true : opts.writable ? false : Boolean(prev.readonly),
     permissions: pickExplicitPermission(opts, prev.permissions || null),
@@ -210,22 +297,35 @@ export function cmdContinue(opts) {
     conversationId: prev.conversation_id,
     continuedFrom: prev.id,
     cwd: targetCwd,
-  });
+  };
+
+  if (opts.wait) {
+    const { job, root: nextRoot } = await runJobInline(jobOpts, {
+      onStarted: (record) => {
+        if (!opts.json) process.stderr.write(`[cospan-local] ${formatJobStartLine(record)}\n`);
+      },
+    });
+    printInlineJobFinished(job, nextRoot, Boolean(opts.json));
+    return;
+  }
+
+  const record = launchDetachedJob(jobOpts);
   printJobStarted(record, Boolean(opts.json));
 }
 
-export function cmdRestart(opts) {
+export async function cmdRestart(opts) {
   validatePermissionsFlags(opts);
   const prevId = opts._[0] || opts.id;
   if (!prevId) die('`restart` requires `<job-id>`');
-  const { job: prev, root: jobRoot } = resolveJob(prevId, repoRoot());
+  const { job: prev, root: jobRoot } = resolveJob(prevId, repoRoot(resolveCommandCwd(opts)));
   if (liveJobStatus(prev) === 'running') die(`job ${prev.id} is still running`);
   if (!prev.spec_file || !fs.existsSync(prev.spec_file)) die(`job ${prev.id} has no spec_file`);
   const spec = JSON.parse(fs.readFileSync(prev.spec_file, 'utf8'));
-  const targetCwd = spec.cwd || prev.cwd || jobRoot || process.cwd();
+  const targetCwd = spec.cwd || prev.cwd || jobRoot || resolveCommandCwd(opts);
   const timeout = validateSendTimeout(opts.timeout || spec.timeout);
-  const record = launchDetachedJob({
+  const jobOpts = {
     target: spec.target,
+    profileId: spec.profile_id || prev.profile_id || null,
     prompt: spec.prompt,
     readonly: spec.readonly,
     permissions: pickExplicitPermission(opts, spec.permissions || null),
@@ -238,6 +338,18 @@ export function cmdRestart(opts) {
     timeout,
     restartedFrom: prev.id,
     cwd: targetCwd,
-  });
+  };
+
+  if (opts.wait) {
+    const { job, root: nextRoot } = await runJobInline(jobOpts, {
+      onStarted: (record) => {
+        if (!opts.json) process.stderr.write(`[cospan-local] ${formatJobStartLine(record)}\n`);
+      },
+    });
+    printInlineJobFinished(job, nextRoot, Boolean(opts.json));
+    return;
+  }
+
+  const record = launchDetachedJob(jobOpts);
   printJobStarted(record, Boolean(opts.json));
 }

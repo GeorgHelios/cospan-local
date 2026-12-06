@@ -71,7 +71,7 @@ export function windowsProcessTable(runner = spawnSync) {
   try {
     res = runner('powershell', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript], {
       encoding: 'utf8',
-      timeout: 15000,
+      timeout: 4000,
       windowsHide: true,
     });
   } catch (err) {
@@ -81,7 +81,7 @@ export function windowsProcessTable(runner = spawnSync) {
     try {
       res = runner('wmic', ['process', 'get', 'ProcessId,ParentProcessId,CreationDate'], {
         encoding: 'utf8',
-        timeout: 15000,
+        timeout: 3000,
         windowsHide: true,
       });
     } catch (err) {
@@ -104,6 +104,7 @@ function markInspectionUnavailable() {
 }
 
 export function processTable() {
+  if (inspectionUnavailable) return null;
   if (process.platform === 'win32') {
     return windowsProcessTable() || markInspectionUnavailable();
   }

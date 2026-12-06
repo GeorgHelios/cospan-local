@@ -1,9 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cospanHomeDir } from './config.mjs';
 import { requestSafeJobCancellation, terminateVerifiedWorker } from './commands/lifecycle.mjs';
-import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
-import { liveJobStatus, loadState, pidAlive, repoRoot } from './job-store.mjs';
+import { buildCrashHint, diagnosticPacket, readTail } from './job-diagnostics.mjs';
+import {
+  inferFallbackFinishedAt,
+  liveJobStatus,
+  loadState,
+  pidAlive,
+  reconcileDeadJobs,
+  repoRoot,
+} from './job-store.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { readTextRetry } from './state-lock.mjs';
@@ -85,8 +93,9 @@ function previewText(rawPrompt, byteLimit) {
 function computeElapsedMs(startedAt, finishedAt, status) {
   const startMs = Date.parse(startedAt || '');
   if (!Number.isFinite(startMs)) return 0;
-  const endMs = status === 'running' ? Date.now() : Date.parse(finishedAt || '') || Date.now();
-  return Math.max(0, endMs - startMs);
+  if (status === 'running') return Math.max(0, Date.now() - startMs);
+  const endMs = Date.parse(finishedAt || '');
+  return Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
 }
 
 function readCachedSpecMeta(specFile) {
@@ -111,8 +120,38 @@ function loadTrajectoryState(trajDir) {
   };
 }
 
+function listAllTrajectoryEntries() {
+  const root = path.join(cospanHomeDir(), 'trajectories');
+  if (!fs.existsSync(root)) return [];
+  const entries = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return [];
+  }
+  for (const name of names) {
+    const trajDir = path.join(root, name);
+    const stateFile = path.join(trajDir, 'state.json');
+    if (!fs.existsSync(stateFile)) continue;
+    const state = loadTrajectoryState(trajDir);
+    const firstWorkspace = state.jobs.find((j) => j?.cwd)?.cwd || null;
+    entries.push({
+      workspace_root: firstWorkspace,
+      trajectory_dir: trajDir,
+      is_primary: false,
+    });
+  }
+  return entries;
+}
+
 function findJobInFamily(workspace, jobId) {
   for (const entry of resolveFamilyTrajectories(workspace)) {
+    const state = loadTrajectoryState(entry.trajectory_dir);
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (job) return { job, entry };
+  }
+  for (const entry of listAllTrajectoryEntries()) {
     const state = loadTrajectoryState(entry.trajectory_dir);
     const job = state.jobs.find((j) => j.id === jobId);
     if (job) return { job, entry };
@@ -126,8 +165,21 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
   const progress = readJsonSafe(job.progress_file);
   const final =
     status !== 'running' && job.result_file ? readJsonSafe(`${job.result_file}.status.json`) : null;
-  const finishedAt = job.finished_at || final?.finished_at || null;
-  const reason = job.reason || final?.reason || null;
+  const finishedAt =
+    job.finished_at || final?.finished_at || (status !== 'running' ? inferFallbackFinishedAt(job) : null);
+  const reason =
+    job.reason ||
+    final?.reason ||
+    (status === 'crashed'
+      ? job.worker_started_at
+        ? 'worker_crashed'
+        : 'worker_terminated_at_startup'
+      : null);
+  let logBytes = null;
+  try {
+    if (job.log_file) logBytes = fs.statSync(job.log_file).size;
+  } catch {}
+  const hint = buildCrashHint(job, status, logBytes);
   const callerSession = job.caller_session_id || specMeta?.caller_session_id || null;
   const rawLatest =
     typeof progress?.latest_text === 'string'
@@ -163,11 +215,16 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
     conversation_id: job.conversation_id || null,
     workspace_root: familyEntry?.workspace_root || job.cwd || null,
     reason,
+    hint,
+    warnings: Boolean(job.warnings || final?.warnings),
     has_result: Boolean(job.result_file && fs.existsSync(job.result_file)),
   };
 }
 
-export function listWorkspaceBoard(workspaceInput, { callerSessionId = null } = {}) {
+export function listWorkspaceBoard(
+  workspaceInput,
+  { callerSessionId = null, includeAllFallback = false } = {}
+) {
   const workspace = resolveBoardWorkspace(workspaceInput);
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
@@ -175,18 +232,30 @@ export function listWorkspaceBoard(workspaceInput, { callerSessionId = null } = 
   const seenPlans = new Set();
   const jobs = [];
   const rawPlans = [];
+  let scope = 'workspace';
 
-  for (const entry of resolveFamilyTrajectories(workspace)) {
-    const state = loadTrajectoryState(entry.trajectory_dir);
-    for (const job of state.jobs) {
-      if (!job?.id || seenJobs.has(job.id)) continue;
-      seenJobs.add(job.id);
-      jobs.push(buildBoardJobItem(job, normalizedCaller, entry));
+  const collectFromEntries = (entries) => {
+    for (const entry of entries) {
+      const state = loadTrajectoryState(entry.trajectory_dir);
+      for (const job of state.jobs) {
+        if (!job?.id || seenJobs.has(job.id)) continue;
+        seenJobs.add(job.id);
+        jobs.push(buildBoardJobItem(job, normalizedCaller, entry));
+      }
+      for (const plan of state.plans) {
+        if (!plan?.id || seenPlans.has(plan.id)) continue;
+        seenPlans.add(plan.id);
+        rawPlans.push(plan);
+      }
     }
-    for (const plan of state.plans) {
-      if (!plan?.id || seenPlans.has(plan.id)) continue;
-      seenPlans.add(plan.id);
-      rawPlans.push(plan);
+  };
+
+  collectFromEntries(resolveFamilyTrajectories(workspace));
+  if (includeAllFallback && jobs.length === 0 && rawPlans.length === 0) {
+    const allEntries = listAllTrajectoryEntries();
+    if (allEntries.length > 0) {
+      collectFromEntries(allEntries);
+      if (jobs.length > 0 || rawPlans.length > 0) scope = 'all_workspaces';
     }
   }
 
@@ -224,11 +293,41 @@ export function listWorkspaceBoard(workspaceInput, { callerSessionId = null } = 
 
   return {
     workspace,
+    scope,
     caller_session_id: normalizedCaller,
     updated_at: new Date().toISOString(),
     plans,
     jobs,
   };
+}
+
+export function cleanBoardCrashedJobs(workspaceInput) {
+  const workspace = resolveBoardWorkspace(workspaceInput);
+  const visitedRoots = new Set();
+  let totalReconciled = 0;
+  let totalRemoved = 0;
+
+  const tryCleanRoot = (targetRoot) => {
+    if (!targetRoot) return;
+    const key = path.resolve(targetRoot);
+    if (visitedRoots.has(key)) return;
+    visitedRoots.add(key);
+    try {
+      const res = reconcileDeadJobs(key, { removeCrashed: true });
+      totalReconciled += res.reconciled || 0;
+      totalRemoved += res.removed || 0;
+    } catch {}
+  };
+
+  for (const entry of resolveFamilyTrajectories(workspace)) {
+    tryCleanRoot(entry.workspace_root);
+  }
+  if (totalRemoved === 0 && totalReconciled === 0) {
+    for (const entry of listAllTrajectoryEntries()) {
+      tryCleanRoot(entry.workspace_root);
+    }
+  }
+  return { ok: true, reconciled: totalReconciled, removed: totalRemoved };
 }
 
 export function readBoardJobDetail(workspaceInput, jobId) {

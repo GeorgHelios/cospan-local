@@ -9,6 +9,7 @@ import {
   normalizeModelEffortAndSpeed,
   TARGET_MODEL_SHORTCUTS,
 } from './harness-catalog.mjs';
+import { replaceFile } from './state-lock.mjs';
 
 export { TARGET_MODEL_SHORTCUTS };
 
@@ -258,14 +259,16 @@ export function saveGlobalConfig(patch, { replace = false } = {}) {
   const next = replace ? structuredClone(patch || {}) : mergeConfigLayer(existing, patch || {});
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, filePath);
+  replaceFile(tmp, filePath);
   return filePath;
 }
 
 export function resetGlobalConfig() {
   const filePath = globalConfigFilePath();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, '{}\n', 'utf8');
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, '{}\n', 'utf8');
+  replaceFile(tmp, filePath);
   return filePath;
 }
 

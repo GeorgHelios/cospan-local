@@ -85,18 +85,54 @@
     }
   }
 
-  async function refreshBoardOnly() {
+  function isUserEditingField() {
+    const active = document.activeElement;
+    if (!active || !active.tagName) return false;
+    return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT';
+  }
+
+  function syncBoardTabBadge() {
+    const badgeEl = document.getElementById('cl-board-tab-badge');
+    if (!badgeEl) return;
+    const runningCount = (state.board?.jobs || []).filter((j) => j.status === 'running').length;
+    const totalJobs = (state.board?.jobs || []).length;
+    const val = runningCount > 0 ? `${runningCount} 运行` : totalJobs > 0 ? String(totalJobs) : '';
+    badgeEl.textContent = val;
+    badgeEl.style.display = val ? '' : 'none';
+  }
+
+  async function refreshBoardOnly({ forceRender = false } = {}) {
     try {
       state.board = await bridge.getBoard();
-      for (const jobId of state.expandedJobs) {
-        const j = (state.board.jobs || []).find((x) => x.id === jobId);
-        if (j && j.status === 'running') {
-          const detail = await bridge.getJobDetail(jobId);
-          if (detail?.ok) state.jobDetails.set(jobId, detail);
+      if (state.tab === 'board') {
+        for (const jobId of state.expandedJobs) {
+          const j = (state.board.jobs || []).find((x) => x.id === jobId);
+          if (j && j.status === 'running') {
+            const detail = await bridge.getJobDetail(jobId);
+            if (detail?.ok) state.jobDetails.set(jobId, detail);
+          }
         }
+      }
+      if (!forceRender && (state.tab !== 'board' || isUserEditingField())) {
+        syncBoardTabBadge();
+        return;
       }
       render();
     } catch {}
+  }
+
+  async function handleCleanCrashed() {
+    try {
+      const res = await bridge.cleanCrashedJobs();
+      if (res?.board) state.board = res.board;
+      const removed = res?.cleaned?.removed || 0;
+      const reconciled = res?.cleaned?.reconciled || 0;
+      showToast(removed > 0 ? `✓ 已清理 ${removed} 条异常记录` : `✓ 已收敛 ${reconciled} 条僵尸记录`);
+      render();
+    } catch (err) {
+      state.error = err?.message || '清理失败';
+      render();
+    }
   }
 
   async function savePatch(patch, toastMsg = '已保存配置') {
@@ -158,7 +194,7 @@
     try {
       await bridge.cancelJob(jobId);
       showToast('已发送停止信号');
-      await refreshBoardOnly();
+      await refreshBoardOnly({ forceRender: true });
     } catch (err) {
       state.error = err?.message || '停止任务失败';
       render();
@@ -206,15 +242,23 @@
 
     const runningCount = (state.board?.jobs || []).filter((j) => j.status === 'running').length;
     const totalJobs = (state.board?.jobs || []).length;
+    const boardBadgeText = runningCount > 0 ? `${runningCount} 运行` : totalJobs > 0 ? String(totalJobs) : '';
     const tabs = el('div', 'cl-tabs');
     for (const d of [
-      { id: 'harnesses', label: '编排配置', badge: 0 },
-      { id: 'board', label: '任务看板', badge: runningCount || totalJobs || 0 },
+      { id: 'harnesses', label: '编排配置', badge: '', badgeId: '' },
+      { id: 'board', label: '任务看板', badge: boardBadgeText, badgeId: 'cl-board-tab-badge' },
     ]) {
       const btn = el('button', `cl-tab ${state.tab === d.id ? 'active' : ''}`);
       btn.type = 'button';
       btn.appendChild(el('span', '', d.label));
-      if (d.badge) btn.appendChild(el('span', 'cl-tab-badge cl-mono', String(d.badge)));
+      if (d.badgeId) {
+        const badgeEl = el('span', 'cl-tab-badge cl-mono', d.badge);
+        badgeEl.id = d.badgeId;
+        if (!d.badge) badgeEl.style.display = 'none';
+        btn.appendChild(badgeEl);
+      } else if (d.badge) {
+        btn.appendChild(el('span', 'cl-tab-badge cl-mono', d.badge));
+      }
       btn.addEventListener('click', () => {
         state.tab = d.id;
         render();
@@ -747,14 +791,51 @@
       box.appendChild(el('div', 'cl-h-vendor', '正在加载执行详情…'));
       return box;
     }
+
+    const reason = detail.job?.reason || detail.diagnostics?.reason || '';
+    const hint = detail.diagnostics?.hint || detail.job?.hint || '';
+    if (status === 'crashed' || status === 'error' || status === 'attention') {
+      const diagLines = [];
+      if (reason) diagLines.push(`原因: ${reason}`);
+      if (hint) diagLines.push(hint);
+      if (diagLines.length) {
+        box.appendChild(el('div', 'cl-banner cl-banner-err', diagLines.join('\n')));
+      }
+    }
+
     if (detail.prompt) {
       box.appendChild(el('div', 'cl-label', '派发指令 (Prompt)'));
       box.appendChild(el('pre', 'cl-pre', detail.prompt));
     }
+
+    const activities = detail.progress?.recent_activities || detail.job?.recent_activities || [];
+    if (activities.length > 0) {
+      box.appendChild(el('div', 'cl-label', `最近执行活动 (${detail.progress?.phase || 'active'})`));
+      const lines = activities.map((a) => {
+        const tag = a.status === 'error' ? 'ERR' : a.status === 'done' ? 'OK ' : 'RUN';
+        const preview = a.input_preview ? `: ${a.input_preview}` : '';
+        return `[${tag}] ${a.tool || 'tool'}${preview}`;
+      });
+      box.appendChild(el('pre', 'cl-pre', lines.join('\n')));
+    }
+
+    const touched = detail.progress?.touched_files || detail.job?.touched_files || [];
+    if (touched.length > 0) {
+      box.appendChild(el('div', 'cl-label', `涉及文件 (${touched.length})`));
+      box.appendChild(el('pre', 'cl-pre', touched.join('\n')));
+    }
+
     const replyText =
       detail.result_text || detail.progress?.latest_text?.text || detail.progress?.latest_text || '';
-    box.appendChild(el('div', 'cl-label', '极简回执 / 输出'));
-    box.appendChild(el('pre', 'cl-pre', replyText || '等待执行回执…'));
+    if (replyText || status === 'running' || status === 'done') {
+      box.appendChild(el('div', 'cl-label', '极简回执 / 输出'));
+      box.appendChild(el('pre', 'cl-pre', replyText || '等待执行回执…'));
+    }
+
+    if (detail.log_tail && detail.log_tail.trim()) {
+      box.appendChild(el('div', 'cl-label', '运行 / 错误日志 (stderr)'));
+      box.appendChild(el('pre', 'cl-pre', detail.log_tail.trim()));
+    }
 
     if (status === 'running') {
       const cancelBtn = el('button', 'cl-btn cl-btn-danger cl-btn-sm', '停止任务');
@@ -771,14 +852,29 @@
   function renderBoardTab(body) {
     const plans = state.board?.plans || [];
     const jobs = state.board?.jobs || [];
+    const crashedCount = jobs.filter((j) => j.status === 'crashed').length;
     const linkedJobIds = new Set();
 
     const bar = el('div', 'cl-field-row');
-    bar.appendChild(el('div', 'cl-h-name', `外部委派记录 (${jobs.length})`));
+    const titleWrap = el('div', 'cl-meta-row');
+    titleWrap.appendChild(el('div', 'cl-h-name', `外部委派记录 (${jobs.length})`));
+    if (state.board?.scope === 'all_workspaces') {
+      titleWrap.appendChild(el('span', 'cl-pill cl-pill-purple', '全部历史项目'));
+    }
+    bar.appendChild(titleWrap);
+
+    const barActions = el('div', 'cl-header-actions');
+    if (crashedCount > 0) {
+      const cleanBtn = el('button', 'cl-btn cl-btn-danger cl-btn-sm', `清理异常 (${crashedCount})`);
+      cleanBtn.type = 'button';
+      cleanBtn.addEventListener('click', handleCleanCrashed);
+      barActions.appendChild(cleanBtn);
+    }
     const refreshBtn = el('button', 'cl-btn cl-btn-sm', '刷新');
     refreshBtn.type = 'button';
-    refreshBtn.addEventListener('click', refreshBoardOnly);
-    bar.appendChild(refreshBtn);
+    refreshBtn.addEventListener('click', () => refreshBoardOnly({ forceRender: true }));
+    barActions.appendChild(refreshBtn);
+    bar.appendChild(barActions);
     body.appendChild(bar);
 
     if (!plans.length && !jobs.length) {
@@ -849,6 +945,9 @@
         );
         const spBadge = speedBadge(j.speed);
         if (spBadge) meta.appendChild(spBadge);
+        if (j.status === 'running' && j.phase) {
+          meta.appendChild(el('span', 'cl-pill cl-pill-warn cl-mono', j.phase));
+        }
         meta.appendChild(el('span', 'cl-h-vendor cl-mono', formatDuration(j.elapsed_ms)));
         item.append(jHead, meta);
         if (state.expandedJobs.has(j.id)) {

@@ -140,5 +140,12 @@
         body: JSON.stringify({ workspace: currentWorkspace, id: jobId }),
       });
     },
+    cleanCrashedJobs() {
+      return fetchJson(withWorkspaceQuery('/api/board/clean-crashed'), {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ workspace: currentWorkspace }),
+      });
+    },
   };
 })();

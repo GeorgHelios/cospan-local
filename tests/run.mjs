@@ -14,9 +14,13 @@ const { wrapPrompt } = await import('../src/envelope.mjs');
 const { saveGlobalConfig, resetGlobalConfig } = await import('../src/config.mjs');
 const { normalizeModelEffortAndSpeed } = await import('../src/harness-catalog.mjs');
 const { resolveHarnessProfile, buildRoutingSummary } = await import('../src/routing.mjs');
-const { createPlanRecord, loadState } = await import('../src/job-store.mjs');
+const { createPlanRecord, liveJobStatus, loadState, reconcileDeadJobs, updateState, workspaceStateDir } = await import('../src/job-store.mjs');
 const { createSidecarRequestHandler } = await import('../src/sidecar/server.mjs');
 const { installForAgyHost } = await import('../src/installer.mjs');
+const { parseCliArgs } = await import('../src/cli-args.mjs');
+const { runJobInline } = await import('../src/job-worker.mjs');
+const { buildCrashHint } = await import('../src/job-diagnostics.mjs');
+const { listWorkspaceBoard } = await import('../src/sidebar-state.mjs');
 
 async function invokeHandler(handler, { method = 'GET', url = '/', headers = {}, body = null }) {
   const req = new EventEmitter();
@@ -217,4 +221,146 @@ test('plan creation and installer bundle verify silent-worker and native subagen
   const summary = buildRoutingSummary({ workspaceRoot: tmpHome });
   assert.ok(summary.native_subagents.self);
   assert.ok(summary.harnesses.codex.profiles.sol);
+});
+
+test('CLI arg parser accepts --cwd, -C, --tail, --wait, --crashed, and --all', () => {
+  const r1 = parseCliArgs(['run', '--to', 'codex:sol', '--cwd', tmpHome, '--prompt', 'hi']);
+  assert.equal(r1.subcmd, 'run');
+  assert.equal(r1.opts.to, 'codex:sol');
+  assert.equal(r1.opts.cwd, tmpHome);
+
+  const r2 = parseCliArgs(['observe', 'job-1', '-C', tmpHome, '--tail', '40']);
+  assert.equal(r2.subcmd, 'observe');
+  assert.equal(r2.opts.cwd, tmpHome);
+  assert.equal(r2.opts.tail, '40');
+
+  const r3 = parseCliArgs(['send', '--to', 'codex:sol', '--wait', '--prompt', 'hi']);
+  assert.equal(r3.opts.wait, true);
+
+  const r4 = parseCliArgs(['clean', '--crashed', '--json']);
+  assert.equal(r4.subcmd, 'clean');
+  assert.equal(r4.opts.crashed, true);
+  assert.equal(r4.opts.json, true);
+});
+
+test('loadState is read-only and does not create trajectory directories', () => {
+  const untouchedWorkspace = path.join(tmpHome, 'never-written-repo');
+  fs.mkdirSync(untouchedWorkspace, { recursive: true });
+  const beforeTrajs = fs.existsSync(path.join(tmpHome, 'trajectories'))
+    ? fs.readdirSync(path.join(tmpHome, 'trajectories')).length
+    : 0;
+  const st = loadState(untouchedWorkspace);
+  assert.deepEqual(st.jobs, []);
+  const afterTrajs = fs.existsSync(path.join(tmpHome, 'trajectories'))
+    ? fs.readdirSync(path.join(tmpHome, 'trajectories')).length
+    : 0;
+  assert.equal(afterTrajs, beforeTrajs);
+});
+
+test('inline run completes without false warnings when an intermediate command exits non-zero', async () => {
+  const mockBin = path.join(tmpHome, 'mock-codex.mjs');
+  fs.writeFileSync(
+    mockBin,
+    [
+      'const events = [',
+      '  { type: "thread.started", thread_id: "thr-inline-1" },',
+      '  { type: "item.completed", item: { id: "cmd_1", type: "command_execution", command: "pytest", exit_code: 1, status: "failed", aggregated_output: "1 failed" } },',
+      '  { type: "item.completed", item: { id: "cmd_2", type: "command_execution", command: "pytest", exit_code: 0, status: "completed", aggregated_output: "all passed" } },',
+      '  { type: "item.completed", item: { id: "msg_1", type: "agent_message", text: "Status: DONE\\nFixed test." } },',
+      '  { type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } },',
+      '];',
+      'for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");',
+      'process.stderr.write("mock codex stderr line\\n");',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const prevCodexBin = process.env.CODEX_BIN;
+  process.env.CODEX_BIN = mockBin;
+  const workDir = path.join(tmpHome, 'inline-workspace');
+  fs.mkdirSync(workDir, { recursive: true });
+  try {
+    let startedId = null;
+    const { job } = await runJobInline(
+      {
+        target: 'codex',
+        profileId: 'sol',
+        prompt: 'Fix the failing test',
+        readonly: true,
+        model: 'gpt-6.2-sol',
+        effort: 'high',
+        speed: 'ultrafast',
+        timeout: '2m',
+        cwd: workDir,
+      },
+      { onStarted: (rec) => (startedId = rec.id) }
+    );
+    assert.ok(startedId);
+    assert.equal(job.id, startedId);
+    assert.equal(job.status, 'done');
+    assert.equal(job.conversation_id, 'thr-inline-1');
+    // Intermediate failing test command must NOT mark the finished job as warnings=true
+    assert.equal(job.warnings, false);
+    assert.equal(fs.existsSync(job.progress_file), false);
+    assert.ok(fs.readFileSync(job.result_file, 'utf8').includes('Status: DONE'));
+    assert.ok(fs.readFileSync(job.log_file, 'utf8').includes('mock codex stderr line'));
+  } finally {
+    if (prevCodexBin === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = prevCodexBin;
+  }
+});
+
+test('dead zombie running jobs reconcile to crashed with Job Object hint and cleanable via Sidecar API', async () => {
+  const ws = path.join(tmpHome, 'zombie-workspace');
+  fs.mkdirSync(ws, { recursive: true });
+  const jobsDir = path.join(workspaceStateDir(ws), 'jobs');
+  const jobId = 'codex-zombie-001';
+  const specFile = path.join(jobsDir, `${jobId}.spec.json`);
+  const logFile = path.join(jobsDir, `${jobId}.log`);
+  fs.writeFileSync(specFile, JSON.stringify({ id: jobId, prompt: 'test zombie', cwd: ws }), 'utf8');
+  fs.writeFileSync(logFile, '', 'utf8');
+
+  const oldStart = new Date(Date.now() - 3600_000).toISOString();
+  updateState((state) => {
+    state.jobs.push({
+      id: jobId,
+      target: 'codex',
+      profile_id: 'sol',
+      status: 'running',
+      pid: 99999999,
+      worker_identity: null,
+      worker_started_at: null,
+      started_at: oldStart,
+      cwd: ws,
+      spec_file: specFile,
+      log_file: logFile,
+      events_file: path.join(jobsDir, `${jobId}.events.jsonl`),
+      progress_file: path.join(jobsDir, `${jobId}.progress.json`),
+      result_file: path.join(jobsDir, `${jobId}.result.md`),
+    });
+  }, ws);
+
+  const boardBefore = listWorkspaceBoard(ws);
+  const zombieItem = boardBefore.jobs.find((j) => j.id === jobId);
+  assert.equal(zombieItem.status, 'crashed');
+  assert.ok(zombieItem.hint && zombieItem.hint.includes('cospan-local run'));
+  assert.ok(buildCrashHint(zombieItem, 'crashed', 0).includes('Job Object'));
+
+  const rec = reconcileDeadJobs(ws);
+  assert.equal(rec.reconciled, 1);
+  assert.equal(loadState(ws).jobs[0].status, 'crashed');
+  assert.equal(liveJobStatus(loadState(ws).jobs[0]), 'crashed');
+
+  const handler = createSidecarRequestHandler({ token: 'tok2', workspaceFallback: ws });
+  const cleanRes = await invokeHandler(handler, {
+    method: 'POST',
+    url: '/api/board/clean-crashed',
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'tok2' },
+    body: { workspace: ws },
+  });
+  assert.equal(cleanRes.status, 200);
+  const parsed = JSON.parse(cleanRes.body);
+  assert.equal(parsed.cleaned.removed, 1);
+  assert.equal(parsed.board.jobs.length, 0);
+  assert.equal(fs.existsSync(specFile), false);
 });

@@ -199,7 +199,9 @@ export function createActivityTracker() {
     }
     populateActivityItem(item, { tool, status, input, output, now });
     data.phase = inferPhaseFromTool(item.tool, item.input_preview);
-    if (item.status === 'error') warn('Tool reported an explicit error; see raw output.');
+    // Intermediate non-zero tool/command exits (e.g. a failing test run before fixing a bug)
+    // are normal during iterative coding and are already visible via activity.status === 'error'.
+    // Keep job-level `warnings` reserved for genuine harness/protocol/guardrail anomalies.
   };
 
   const updateText = ({ key, stepIndex = null, text, delta = false, status = 'running' }) => {

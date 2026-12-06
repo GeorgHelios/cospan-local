@@ -75,7 +75,20 @@ function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimAr
 }
 
 export async function runStreaming(opts) {
-  const { driver, binary, args, stdinText = null, cwd, env = process.env, job, budget, signal, update, conversation } = opts;
+  const {
+    driver,
+    binary,
+    args,
+    stdinText = null,
+    cwd,
+    env = process.env,
+    job,
+    budget,
+    signal,
+    update,
+    conversation,
+    onStderrChunk = (chunk) => process.stderr.write(chunk),
+  } = opts;
   const rawFd = fs.openSync(job.events_file, 'a');
   const session = driver.createStreamSession({ onConversation: conversation });
   const state = {
@@ -170,7 +183,7 @@ export async function runStreaming(opts) {
     );
     state.child.stderr.on('data', (chunk) =>
       safely(() => {
-        process.stderr.write(chunk);
+        onStderrChunk(chunk);
         session.writeStderr(chunk);
         state.stderr = excerpt(state.stderr + chunk.toString('utf8'), 8192, true).text;
       })
@@ -198,7 +211,7 @@ export async function runStreaming(opts) {
     safely(() => parser.end());
     const finalized = session.finalize(state.exitCode);
     clearTimeout(state.publishTimer);
-    if (isInspectionUnavailable()) {
+    if (isInspectionUnavailable() && state.reason) {
       session.warn('Process-tree inspection unavailable in sandbox.');
     }
     publish();

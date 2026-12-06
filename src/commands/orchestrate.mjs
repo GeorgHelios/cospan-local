@@ -1,11 +1,11 @@
 import fs from 'node:fs';
-import { die } from '../cli-args.mjs';
+import { die, resolveCommandCwd } from '../cli-args.mjs';
 import { createPlanRecord, liveJobStatus, loadState, repoRoot } from '../job-store.mjs';
 import { buildRoutingSummary, resolveHarnessProfile } from '../routing.mjs';
 import { discoverAllTargets, loadEffectiveConfig } from '../targets.mjs';
 
 export function cmdRoute(opts) {
-  const root = repoRoot(process.cwd());
+  const root = repoRoot(resolveCommandCwd(opts));
   const summary = buildRoutingSummary({
     workspaceRoot: root,
     explicitConfigPath: opts.config,
@@ -66,7 +66,7 @@ function parseSubtasksInput(opts) {
 
 export function cmdPlan(opts) {
   const action = (opts._[0] || 'list').toLowerCase();
-  const root = repoRoot(process.cwd());
+  const root = repoRoot(resolveCommandCwd(opts));
 
   if (action === 'create') {
     const goal = opts.goal || opts.title || '任务拆解计划';

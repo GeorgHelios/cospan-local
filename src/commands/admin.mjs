@@ -1,4 +1,4 @@
-import { die } from '../cli-args.mjs';
+import { die, resolveCommandCwd } from '../cli-args.mjs';
 import { installForAgyHost } from '../installer.mjs';
 import { repoRoot } from '../job-store.mjs';
 import { startSidecarServer } from '../sidecar/server.mjs';
@@ -14,7 +14,7 @@ import {
 } from '../targets.mjs';
 
 export function cmdConfig(opts) {
-  const root = repoRoot();
+  const root = repoRoot(resolveCommandCwd(opts));
   if (opts.reset) {
     const file = resetGlobalConfig();
     if (opts.json) process.stdout.write(JSON.stringify({ reset: file }, null, 2) + '\n');
@@ -44,7 +44,10 @@ export function cmdConfig(opts) {
 
 export function cmdDoctor(opts) {
   const discovered = discoverAllTargets({ probeVersion: true });
-  const { config } = loadEffectiveConfig({ workspaceRoot: repoRoot(), explicitConfigPath: opts.config });
+  const { config } = loadEffectiveConfig({
+    workspaceRoot: repoRoot(resolveCommandCwd(opts)),
+    explicitConfigPath: opts.config,
+  });
   if (opts.json) {
     process.stdout.write(JSON.stringify({ targets: discovered, autoFallback: config.autoFallback }, null, 2) + '\n');
     return;

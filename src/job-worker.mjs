@@ -55,7 +55,7 @@ function spawnDetachedWorkerProcess(id, cwd, logFile) {
   }
 }
 
-export function launchDetachedJob({
+function prepareJobSpecAndRecord({
   target,
   profileId = null,
   prompt,
@@ -77,13 +77,15 @@ export function launchDetachedJob({
   restartedFrom = null,
   callerSessionId = null,
   cwd = process.cwd(),
+  initialPid = null,
 }) {
   const driver = getDriver(target);
   const binary = resolveTargetBinary(driver.id);
   if (!binary) {
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${driver.installHint || ''}`);
   }
-  const root = repoRoot(cwd);
+  const resolvedCwd = path.resolve(cwd || process.cwd());
+  const root = repoRoot(resolvedCwd);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, speed, config, prior });
@@ -109,7 +111,7 @@ export function launchDetachedJob({
     subtask_id: subtaskId || prior?.subtask_id || null,
     title: title || prior?.title || null,
     timeout,
-    cwd,
+    cwd: resolvedCwd,
     caller_host: process.env.COSPAN_CALLER_HOST || 'agy',
     caller_session_id:
       callerSessionId ||
@@ -132,13 +134,12 @@ export function launchDetachedJob({
   };
   fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
 
-  const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
   const record = {
     id,
     target: driver.id,
     ...baseMeta,
     status: 'running',
-    pid: child.pid,
+    pid: initialPid,
     worker_identity: null,
     started_at: new Date().toISOString(),
     conversation_id: conversationId,
@@ -152,7 +153,28 @@ export function launchDetachedJob({
     syncPlanSubtaskForJob(state, record);
   }, root);
 
+  return { record, spec, root, cwd: resolvedCwd, paths };
+}
+
+export function launchDetachedJob(opts) {
+  const { record, root, cwd, paths } = prepareJobSpecAndRecord({ ...opts, initialPid: null });
+  let child;
+  try {
+    child = spawnDetachedWorkerProcess(record.id, cwd, paths.log_file);
+  } catch (err) {
+    updateJob(record.id, { status: 'error', reason: 'launch_error', finished_at: new Date().toISOString() }, root);
+    throw err;
+  }
+  record.pid = child.pid;
+  updateJob(record.id, { pid: child.pid }, root);
   return record;
+}
+
+export async function runJobInline(opts, { onStarted = null } = {}) {
+  const { record, root } = prepareJobSpecAndRecord({ ...opts, initialPid: process.pid });
+  if (typeof onStarted === 'function') onStarted(record);
+  const finished = await executeJobWorker(record.id, { root, inlineLogFile: true });
+  return { job: finished, root };
 }
 
 function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarnings) {
@@ -183,13 +205,13 @@ async function waitForJobRecord(jobId, root, timeoutMs = 10000) {
   return job;
 }
 
-export async function cmdWorker(jobId) {
+export async function executeJobWorker(jobId, { root = repoRoot(), inlineLogFile = false } = {}) {
   setWorkerMode(true);
-  const root = repoRoot();
   const job = await waitForJobRecord(jobId, root);
   const spec = JSON.parse(fs.readFileSync(job.spec_file, 'utf8'));
   const driver = getDriver(spec.target);
   const controller = new AbortController();
+  const logFd = inlineLogFile && job.log_file ? fs.openSync(job.log_file, 'a') : null;
 
   const checkCancel = () => {
     if (fs.existsSync(job.spec_file + '.cancel')) controller.abort();
@@ -263,6 +285,10 @@ export async function cmdWorker(jobId) {
       signal: controller.signal,
       update: (fields) => updateJob(jobId, fields, root),
       conversation: rememberSession,
+      onStderrChunk: (chunk) => {
+        if (logFd !== null) fs.writeSync(logFd, chunk);
+        else process.stderr.write(chunk);
+      },
     });
     if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
     if (controller.signal.aborted) {
@@ -291,6 +317,7 @@ export async function cmdWorker(jobId) {
         fs.unlinkSync(finished.progress_file);
       } catch {}
     }
+    return finished;
   } catch (error) {
     const existing = loadState(root).jobs?.find((j) => j.id === jobId);
     if (!existing) throw error;
@@ -321,9 +348,20 @@ export async function cmdWorker(jobId) {
       root
     );
     process.exitCode = JOB_EXIT_CODES[finished.status] ?? 1;
+    return finished;
   } finally {
     clearInterval(cancelTimer);
     process.removeListener('SIGTERM', onSignal);
     process.removeListener('SIGINT', onSignal);
+    if (logFd !== null) {
+      try {
+        fs.closeSync(logFd);
+      } catch {}
+    }
+    setWorkerMode(false);
   }
+}
+
+export async function cmdWorker(jobId) {
+  await executeJobWorker(jobId, { root: repoRoot(), inlineLogFile: false });
 }

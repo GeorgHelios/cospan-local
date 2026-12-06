@@ -7,8 +7,8 @@ import {
   printHelp,
 } from './cli-args.mjs';
 import { cmdConfig, cmdDoctor, cmdInstall, cmdServe } from './commands/admin.mjs';
-import { cmdAsk, cmdContinue, cmdDispatch, cmdRestart, cmdSend } from './commands/dispatch.mjs';
-import { cmdCancel, cmdObserve, cmdResult, cmdStatus, cmdWait } from './commands/lifecycle.mjs';
+import { cmdAsk, cmdContinue, cmdDispatch, cmdRestart, cmdRun, cmdSend } from './commands/dispatch.mjs';
+import { cmdCancel, cmdClean, cmdObserve, cmdResult, cmdStatus, cmdWait } from './commands/lifecycle.mjs';
 import { cmdPlan, cmdRoute } from './commands/orchestrate.mjs';
 import { repoRoot, workspaceStateDir } from './job-store.mjs';
 import { cmdWorker } from './job-worker.mjs';
@@ -16,6 +16,7 @@ import { cmdWorker } from './job-worker.mjs';
 export { durationToMs, JOB_EXIT_CODES, parseCliArgs, repoRoot, workspaceStateDir };
 
 const SUBCOMMAND_HANDLERS = {
+  run: cmdRun,
   dispatch: cmdDispatch,
   send: cmdSend,
   route: cmdRoute,
@@ -26,6 +27,7 @@ const SUBCOMMAND_HANDLERS = {
   observe: cmdObserve,
   result: cmdResult,
   cancel: cmdCancel,
+  clean: cmdClean,
   restart: cmdRestart,
   status: cmdStatus,
   config: cmdConfig,

@@ -1,6 +1,6 @@
 {
   "name": "cospan-local",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Localized Cospan multi-harness task orchestration & smart routing plugin for Antigravity, Codex, Claude Code, and DeepSeek Harness.",
   "type": "module",
   "bin": {

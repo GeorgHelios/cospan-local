@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
-export const PACKAGE_VERSION = '1.1.0';
+export const PACKAGE_VERSION = '1.2.0';
 export const MAX_INLINE_BYTES = 512 * 1024;
 export const MAX_BACKGROUND_MS = 120 * 60 * 1000;
 export const MAX_RETAINED_JOBS = 80;
@@ -66,6 +67,9 @@ const VALUE_FLAGS = new Set([
   '--host',
   '--config',
   '--port',
+  '--cwd',
+  '-C',
+  '--tail',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -77,11 +81,15 @@ const BOOL_FLAGS = new Set([
   '--fast',
   '--no-fast',
   '--ultrafast',
+  '--wait',
+  '-w',
   '--raw',
   '--last',
   '--stdin',
   '--json',
   '--force',
+  '--crashed',
+  '--all',
   '--init',
   '--reset',
   '--help',
@@ -95,12 +103,15 @@ const BOOL_FLAG_ALIASES = {
   '--help': 'help',
   '-v': 'version',
   '--version': 'version',
+  '-w': 'wait',
+  '--wait': 'wait',
   '--full-access': 'unrestricted',
   '--unrestricted': 'unrestricted',
   '--no-fast': 'noFast',
 };
 
 const VALUE_FLAG_ALIASES = {
+  '-C': 'cwd',
   '--prompt-file': 'promptFile',
   '--task-type': 'taskType',
   '--subtasks-file': 'subtasksFile',
@@ -214,6 +225,23 @@ export function validateSendTimeout(rawTimeout) {
   return timeout;
 }
 
+export function resolveCommandCwd(opts) {
+  if (!opts?.cwd) return process.cwd();
+  const resolved = path.resolve(String(opts.cwd));
+  if (!fs.existsSync(resolved)) {
+    die(`--cwd directory does not exist: "${resolved}"`);
+  }
+  const stat = fs.statSync(resolved);
+  return stat.isFile() ? path.dirname(resolved) : resolved;
+}
+
+export function parseTailLines(rawTail) {
+  if (rawTail === undefined || rawTail === null || rawTail === '') return null;
+  const n = Number.parseInt(String(rawTail), 10);
+  if (!Number.isFinite(n) || n <= 0) die(`invalid --tail "${rawTail}" (expected positive integer)`);
+  return Math.min(n, 2000);
+}
+
 export function pickExplicitPermission(opts, fallback = null) {
   if (opts.restricted) return 'restricted';
   if (opts.unrestricted) return 'unrestricted';
@@ -225,22 +253,27 @@ export function printHelp() {
     `cospan-local v${PACKAGE_VERSION} — Localized Multi-Harness Orchestration`,
     '',
     'Usage:',
-    '  cospan-local route [--json]                  # Inspect live harness profiles (model/effort/speed)',
-    '  cospan-local send --to <codex|dsh|claude|agy> [--task-type <label>] [--readonly|--writable]',
+    '  cospan-local route [--cwd <dir>] [--json]    # Inspect live harness profiles (model/effort/speed)',
+    '  cospan-local run --to <codex[:profile]|dsh|claude> [--cwd <dir>] [--task-type <label>] [--readonly|--writable]',
     '    [--plan <id>] [--subtask <id>] [--title "<t>"] [--model <m>] [--effort <e>]',
     '    [--speed <inherit|standard|fast|ultrafast>] [--timeout <dur>] (--prompt <t> | --prompt-file <p> | --stdin) [--json]',
-    '  cospan-local dispatch --to <harness> ...     # Alias of send for main-conversation orchestration',
-    '  cospan-local plan create --goal "<goal>" (--subtasks-json <json> | --subtasks-file <path>) [--json]',
-    '  cospan-local plan list [--json]',
-    '  cospan-local wait [<job-id>...] [--timeout <dur>]',
-    '  cospan-local observe [<job-id>]',
-    '  cospan-local result [<job-id>]',
-    '  cospan-local continue (--id <job-id> | --last [--to <target>]) [--speed <s>] --prompt "<t>"',
-    '  cospan-local cancel <job-id>',
-    '  cospan-local status [<job-id>]',
-    '  cospan-local ask --to <target> [--model <m>] [--effort <e>] [--speed <s>] --prompt "<q>"',
-    '  cospan-local config [--reset] [--json]',
-    '  cospan-local doctor [--json]',
+    '                                                 # Recommended on Windows: runs & waits in-process (immune to Job Object termination)',
+    '  cospan-local send --to <codex[:profile]|...> [--wait] [--cwd <dir>] ...',
+    '                                                 # Async dispatch (pass --wait to run & wait in-process)',
+    '  cospan-local dispatch --to <harness> ...       # Alias of send',
+    '  cospan-local plan create --goal "<goal>" (--subtasks-json <json> | --subtasks-file <path>) [--cwd <dir>] [--json]',
+    '  cospan-local plan list [--cwd <dir>] [--json]',
+    '  cospan-local wait [<job-id>...] [--cwd <dir>] [--timeout <dur>]',
+    '  cospan-local observe [<job-id>] [--cwd <dir>] [--tail <lines>]',
+    '  cospan-local result [<job-id>] [--cwd <dir>] [--tail <lines>]',
+    '  cospan-local continue (--id <job-id> | --last [--to <target>]) [--wait] [--cwd <dir>] [--speed <s>] --prompt "<t>"',
+    '  cospan-local restart <job-id> [--wait] [--cwd <dir>] [--timeout <dur>]',
+    '  cospan-local cancel <job-id> [--cwd <dir>]',
+    '  cospan-local status [<job-id>] [--cwd <dir>] [--tail <lines>] [--json]',
+    '  cospan-local clean [--crashed | --all] [--cwd <dir>] [--json]',
+    '  cospan-local ask --to <target[:profile]> [--cwd <dir>] [--model <m>] [--effort <e>] [--speed <s>] --prompt "<q>"',
+    '  cospan-local config [--cwd <dir>] [--reset] [--json]',
+    '  cospan-local doctor [--cwd <dir>] [--json]',
     '  cospan-local install [--host agy] [--json]',
     '  cospan-local serve [--port <port>]',
     '',

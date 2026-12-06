@@ -11,6 +11,7 @@ import {
 import { buildRoutingSummary } from '../routing.mjs';
 import {
   cancelBoardJob,
+  cleanBoardCrashedJobs,
   listWorkspaceBoard,
   readBoardJobDetail,
   resolveBoardWorkspace,
@@ -216,14 +217,20 @@ export function createSidecarRequestHandler({ token, workspaceFallback } = {}) {
         return;
       }
 
+      const rawWorkspaceParam = url.searchParams.get('workspace');
+      const hasExplicitWorkspace = Boolean(rawWorkspaceParam && rawWorkspaceParam.trim());
       const workspace = resolveBoardWorkspace(
-        url.searchParams.get('workspace') || workspaceFallback || process.cwd()
+        rawWorkspaceParam || workspaceFallback || process.cwd()
       );
 
       if (req.method === 'GET' && url.pathname === '/api/board') {
         const conv =
           url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
-        sendJson(res, 200, { ok: true, ...listWorkspaceBoard(workspace, { callerSessionId: conv }) });
+        const includeAllFallback = !hasExplicitWorkspace || url.searchParams.get('scope') === 'all';
+        sendJson(res, 200, {
+          ok: true,
+          ...listWorkspaceBoard(workspace, { callerSessionId: conv, includeAllFallback }),
+        });
         return;
       }
 
@@ -276,6 +283,20 @@ export function createSidecarRequestHandler({ token, workspaceFallback } = {}) {
         }
         const result = await cancelBoardJob(body?.workspace || workspace, id);
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/board/clean-crashed') {
+        const body = await readJsonBody(req);
+        const targetWorkspace = body?.workspace || workspace;
+        const cleaned = cleanBoardCrashedJobs(targetWorkspace);
+        const conv =
+          url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+        sendJson(res, 200, {
+          ok: true,
+          cleaned,
+          board: listWorkspaceBoard(targetWorkspace, { callerSessionId: conv }),
+        });
         return;
       }
 

@@ -1,19 +1,34 @@
 import fs from 'node:fs';
 import { collectUniqueWaitIds, waitForBatchJobs } from '../batch-wait.mjs';
 import { processIdentity } from '../process-tree.mjs';
-import { DEFAULT_WAIT_TIMEOUT, die, durationToMs, JOB_EXIT_CODES } from '../cli-args.mjs';
-import { renderJobResponse } from '../job-diagnostics.mjs';
+import {
+  DEFAULT_WAIT_TIMEOUT,
+  die,
+  durationToMs,
+  JOB_EXIT_CODES,
+  parseTailLines,
+  resolveCommandCwd,
+} from '../cli-args.mjs';
+import { readTail, renderJobResponse } from '../job-diagnostics.mjs';
 import {
   findJob,
   liveJobStatus,
   loadState,
   lookupJob,
   pidAlive,
+  reconcileDeadJobs,
   refreshJobs,
   repoRoot,
   resolveJob,
   updateState,
 } from '../job-store.mjs';
+import { readTextRetry } from '../state-lock.mjs';
+
+function tailLinesOfText(text, count) {
+  if (!text || !count) return text || '';
+  const lines = String(text).split(/\r?\n/);
+  return lines.slice(-count).join('\n');
+}
 
 export async function cmdWait(opts) {
   const ids = collectUniqueWaitIds(opts);
@@ -21,7 +36,7 @@ export async function cmdWait(opts) {
   const budget = durationToMs(timeout);
   if (!Number.isFinite(budget) || budget < 0) die(`invalid --timeout "${timeout}"`);
 
-  let jobRoot = repoRoot();
+  let jobRoot = repoRoot(resolveCommandCwd(opts));
   if (ids.length > 1) return waitForBatchJobs(ids, { root: jobRoot, budget });
   const id = ids[0] || null;
   const findTarget = () => {
@@ -46,13 +61,34 @@ export async function cmdWait(opts) {
 
 export function cmdObserve(opts) {
   const id = opts._[0] || opts.id || null;
-  const { job, root } = resolveJob(id);
+  const tailLines = parseTailLines(opts.tail);
+  const { job, root } = resolveJob(id, repoRoot(resolveCommandCwd(opts)));
+  if (tailLines) {
+    const status = liveJobStatus(job);
+    const logTail = job.log_file ? tailLinesOfText(readTail(job.log_file, 65536), tailLines) : '';
+    const eventsTail =
+      job.events_file && fs.existsSync(job.events_file)
+        ? tailLinesOfText(readTail(job.events_file, 65536), tailLines)
+        : '';
+    const payload = {
+      job_id: job.id,
+      target: job.target,
+      status,
+      tail_lines: tailLines,
+      log_tail: logTail,
+      events_tail: eventsTail,
+    };
+    process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+    process.exitCode = JOB_EXIT_CODES[status] ?? 1;
+    return;
+  }
   renderJobResponse(job, { observeOnly: true, root });
 }
 
 export function cmdResult(opts) {
-  const root = repoRoot();
+  const root = repoRoot(resolveCommandCwd(opts));
   const id = opts._[0] || opts.id || null;
+  const tailLines = parseTailLines(opts.tail);
   let jobRoot = root;
   let job = null;
   if (id) {
@@ -69,24 +105,35 @@ export function cmdResult(opts) {
   if (!job) die(id ? `no job "${id}" in this repository` : 'no finished jobs');
   if (job.status === 'running') die(`job ${job.id} is still running`);
   if (!fs.existsSync(job.result_file)) die(`job ${job.id} (${job.status}) has no stored result`);
+  if (tailLines) {
+    const body = readTextRetry(job.result_file);
+    process.stdout.write(tailLinesOfText(body, tailLines).trimEnd() + '\n');
+    process.exitCode = job.status === 'attention' ? 5 : 0;
+    return;
+  }
   renderJobResponse(job, { root: jobRoot });
   process.exitCode = job.status === 'attention' ? 5 : 0;
 }
 
 export function cmdStatus(opts) {
-  const root = repoRoot();
+  const root = repoRoot(resolveCommandCwd(opts));
   const id = opts._[0] || opts.id || null;
+  const tailLines = parseTailLines(opts.tail);
   if (id) {
     const found = lookupJob(id, root);
     if (!found) die(`no job "${id}" in this repository`);
     const job = { ...found.job, status: liveJobStatus(found.job) };
+    if (tailLines) {
+      job.log_tail = job.log_file ? tailLinesOfText(readTail(job.log_file, 65536), tailLines) : '';
+    }
     process.stdout.write(JSON.stringify(job, null, 2) + '\n');
     process.exitCode = JOB_EXIT_CODES[job.status] ?? 1;
     return;
   }
   const state = loadState(root);
   refreshJobs(state);
-  const jobs = state.jobs || [];
+  const allJobs = state.jobs || [];
+  const jobs = tailLines ? allJobs.slice(-tailLines) : allJobs;
   if (opts.json) {
     process.stdout.write(JSON.stringify({ jobs }, null, 2) + '\n');
     return;
@@ -95,13 +142,29 @@ export function cmdStatus(opts) {
     process.stdout.write('No cospan-local jobs recorded in this repository.\n');
     return;
   }
+  const shown = tailLines ? jobs : jobs.slice(-20);
   process.stdout.write('id | type | target | model | effort | speed | status\n');
-  for (const j of jobs.slice(-20)) {
+  for (const j of shown) {
     process.stdout.write(
       `${j.id} | ${j.task_type || '-'} | ${j.target} | ${j.model || 'default'} | ` +
         `${j.effort || 'default'} | ${j.speed || 'standard'} | ${j.status}\n`
     );
   }
+}
+
+export function cmdClean(opts) {
+  const root = repoRoot(resolveCommandCwd(opts));
+  const summary = reconcileDeadJobs(root, {
+    removeCrashed: Boolean(opts.crashed),
+    removeAllEnded: Boolean(opts.all),
+  });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify({ ok: true, workspace: root, ...summary }, null, 2) + '\n');
+    return;
+  }
+  process.stdout.write(
+    `Cleaned workspace ${root}: reconciled=${summary.reconciled}, removed=${summary.removed}, remaining=${summary.total ?? 0}\n`
+  );
 }
 
 export function requestSafeJobCancellation(id, root, { getProcessIdentity = processIdentity } = {}) {
@@ -141,7 +204,7 @@ export function terminateVerifiedWorker(job) {
 export async function cmdCancel(opts) {
   const id = opts._[0] || opts.id;
   if (!id) die('`cancel` requires a job id');
-  const found = lookupJob(id, repoRoot());
+  const found = lookupJob(id, repoRoot(resolveCommandCwd(opts)));
   if (!found) die(`no job "${id}" in this repository`);
   const res = requestSafeJobCancellation(id, found.root);
   if (!res.ok) die(res.error);

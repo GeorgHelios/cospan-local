@@ -39,7 +39,7 @@ description: 本地化 Cospan 主对话自主编排协议。Antigravity 主对�
 在准备派活前，先读取前端实时配置（包含原生子对话档位、Codex 各细分模型档位与已启用的外部 Harness；已禁用的如 \`dsh\` 自动跳过）：
 
 \`\`\`bash
-${cmd} route --json
+${cmd} route --cwd "<项目目录>" --json
 \`\`\`
 
 你会看到两大执行池：
@@ -49,25 +49,27 @@ ${cmd} route --json
    - \`agy:browser\` → 调用原生 \`invoke_subagent(TypeName="browser", Model=<配置档位>)\`
 2. **\`harnesses.codex.profiles\`（Codex 细分模型档位，各有擅长）**：
    - 例如 \`codex:sol\`（日常核心编码、审查、排错）、\`codex:astra\`（复杂架构评审、高难算法推理）、\`codex:terra\`（页面交互与端到端实测），以及用户自定义档位。
-   - 按任务特性挑选最匹配的启用档位，通过 \`--to codex:<profile>\` 派发：
+   - **推荐使用一体化托管命令 \`run\`（等同 \`send --wait\`）派发**，通过 \`run_command\`（\`WaitMsBeforeAsync: 500\`）交由 Antigravity 后台异步托管，完成后自动唤醒并直接返回结果（**不要拆成独立的 \`send\` + \`wait\`**，Windows 下父 shell 退出会触发 Job Object 回收脱离的子进程导致秒崩）：
      \`\`\`bash
-     ${cmd} send --to codex:<profile> [--readonly] [--task-type "<任务类型>"] \\
+     ${cmd} run --to codex:<profile> --cwd "<项目目录>" [--readonly] [--task-type "<任务类型>"] \\
        [--plan <plan_id> --subtask <subtask_id>] [--title "<简短标题>"] \\
-       --prompt-file "<subtask-prompt.txt>" --json
+       --prompt-file "<subtask-prompt.txt>"
      \`\`\`
+   - **并行多任务**：直接在同一步并行发起多条 \`run_command\`（均设 \`WaitMsBeforeAsync: 500\`）各自调用 \`${cmd} run ...\`，然后结束当前轮次等待系统自动唤醒（禁止轮询）。
+   - **直接传 \`--cwd "<项目目录>"\`**：无需在 PowerShell 里拼接 \`cd ... ; node ...\`。
    - **不要覆盖** \`--model\`、\`--effort\`、\`--speed\`（除非用户临时指定），让前端为每个模型档位配好的真实思考强度与速度档位（如 \`sol\` 的 \`ultrafast\`、\`astra\` 的 \`fast\`）自动生效。
 
 ## 3. Codex「静默干活 + 主对话亲自验收与返工」闭环
 
 当 \`codex.quietReport\` 开启（默认开启）时：
 1. **派活阶段**：告诉 Codex 精确的文件边界、修改目标和需要跑的检查命令；Codex 会静默写代码并在结束时只返回 ≤5 行极简回执（状态 + 改动文件 + 验证结果），不输出冗长机器腔报告。
-2. **等待阶段**：用 \`run_command\`（\`WaitMsBeforeAsync: 500\`）挂起 \`${cmd} wait <job_id...> --timeout 30m\` 并结束当前轮次，等系统自动唤醒（禁止轮询）。
+2. **托管等待**：\`${cmd} run ...\` 配合 \`run_command(WaitMsBeforeAsync: 500)\` 自动在后台跑完并唤醒主对话（同时实时同步进度到 Cospan Local 侧边栏任务看板，支持随时点「停止任务」）。
 3. **主对话亲自验收与收尾（最关键！）**：
    - **绝不直接照搬 Codex 的回复给用户！**
    - 收到回执后，主对话亲自查看项目改动（读关键修改文件、看 \`git diff\`、必要时补充验证）。
-   - **若发现 Bug、边界遗漏或代码风格不对**：主对话直接把具体修改点打回给 Codex 返工：
+   - **若发现 Bug、边界遗漏或代码风格不对**：主对话直接把具体修改点打回给 Codex 返工（同样使用 \`--wait\` + \`WaitMsBeforeAsync: 500\`）：
      \`\`\`bash
-     ${cmd} continue --id <job_id> --prompt "<具体要修的问题和位置>" --json
+     ${cmd} continue --id <job_id> --wait --cwd "<项目目录>" --prompt "<具体要修的问题和位置>"
      \`\`\`
      （或按需改派其他更合适的 Codex 模型档位如 \`codex:astra\`）。
    - **若验收通过**：由主对话亲自做最后的小幅润色/收尾，并用自然、清晰、直接的人话向用户汇报最终结果。
@@ -84,12 +86,12 @@ user-invocable: false
 
 # cospan-local-jobs (Antigravity Local Protocol)
 
-- \`${cmd} route --json\` — read live \`native_subagents\` (\`invoke_subagent\` profiles) and \`harnesses.codex.profiles\` (\`sol\`, \`astra\`, \`terra\`, custom).
-- \`${cmd} send --to codex:<profile> [--readonly] [--task-type "<label>"] --prompt "..." --json\` — dispatch async job using that Codex model profile's model/effort/speed and Silent-Worker mode.
-- \`${cmd} plan create --goal "..." --subtasks-file <path> --json\` — optional plan card for multi-subtask runs.
-- \`${cmd} wait <id...> --timeout 30m\` — background WaitAll barrier (\`WaitMsBeforeAsync: 500\`, then end turn).
-- \`${cmd} continue --id <id> --prompt "..."\` — send targeted rework instructions back to the same Codex session.
-- \`${cmd} observe <id>\` / \`result <id>\` / \`cancel <id>\` / \`status [id]\`.
+- \`${cmd} route [--cwd "<dir>"] --json\` — read live \`native_subagents\` (\`invoke_subagent\` profiles) and \`harnesses.codex.profiles\` (\`sol\`, \`astra\`, \`terra\`, custom).
+- \`${cmd} run --to codex:<profile> --cwd "<dir>" [--readonly] [--task-type "<label>"] --prompt-file "<path>"\` — **preferred on Windows**: runs & waits in-process (immune to Job Object termination). Invoke via \`run_command(WaitMsBeforeAsync: 500)\` and end turn.
+- \`${cmd} continue --id <id> --wait --cwd "<dir>" --prompt "..."\` — send targeted rework instructions back to the same Codex session and wait in-process.
+- \`${cmd} restart <id> --wait --cwd "<dir>"\` — rerun a failed/crashed job in-process.
+- \`${cmd} plan create --goal "..." --subtasks-file <path> --cwd "<dir>" --json\` — optional plan card for multi-subtask runs.
+- \`${cmd} observe <id> [--cwd "<dir>"] [--tail 50]\` / \`result <id> [--tail 50]\` / \`cancel <id>\` / \`status [id] [--tail 20]\` / \`clean --crashed [--cwd "<dir>"]\`.
 `;
 }
 
@@ -102,11 +104,11 @@ Antigravity (the main conversation, e.g., Neon) is the sole human-facing communi
 - **Never apply a rigid workflow to every turn.** Handle simple questions, casual chat, and tiny edits directly in the main conversation without invoking \`cospan-local\`.
 - **Two unified delegation pools** (read live status via \`${cmd} route --json\`; skip any disabled harness such as \`dsh\` when disabled):
   1. **Antigravity Native Subagents (\`native_subagents\`: \`self\`, \`research\`, \`browser\`)**: Always invoke directly via Antigravity's built-in \`invoke_subagent\` tool using the user's configured \`model\` and \`workspace\` — **never** shell out to an external \`agy\` CLI.
-  2. **Codex Multi-Model Profiles (\`codex:sol\`, \`codex:astra\`, \`codex:terra\`, or custom slots)**: Pick the specific enabled Codex model profile best matched to each subtask's nature and dispatch via \`${cmd} send --to codex:<profile> ...\` without overriding \`--model\`, \`--effort\`, or \`--speed\`.
+  2. **Codex Multi-Model Profiles (\`codex:sol\`, \`codex:astra\`, \`codex:terra\`, or custom slots)**: Pick the specific enabled Codex model profile best matched to each subtask's nature and dispatch via \`${cmd} run --to codex:<profile> --cwd "<repo>" ...\` (with \`WaitMsBeforeAsync: 500\`) without overriding \`--model\`, \`--effort\`, or \`--speed\`. Prefer \`run\` / \`--wait\` over detached \`send\` + \`wait\` on Windows to avoid Job Object termination of child workers.
 - **Silent-Worker + Main-Conversation Review Loop (Codex)**:
   - Treat Codex as a silent high-quota coding worker, NOT the final speaker. Never dump Codex's raw prose to the user.
   - After Codex finishes writing code, **inspect the actual repository changes yourself** (read modified files / \`git diff\` / verify).
-  - If issues remain, send concrete delta fixes back to Codex via \`${cmd} continue --id <job_id> --prompt "..."\` (or re-dispatch).
+  - If issues remain, send concrete delta fixes back to Codex via \`${cmd} continue --id <job_id> --wait --cwd "<repo>" --prompt "..."\` (or re-dispatch).
   - Once verified, perform any final polish yourself and present a clear, natural human summary to the user.
 `;
 }

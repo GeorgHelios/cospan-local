@@ -8,26 +8,32 @@ import { readTextRetry, replaceFile, withStateLock } from './state-lock.mjs';
 import { atomicJSON } from './stream-worker.mjs';
 import { die, MAX_RETAINED_JOBS } from './cli-args.mjs';
 
-const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'attention']);
+const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'attention', 'crashed']);
 const MAX_RETAINED_PLANS = 30;
 const repoRootCache = new Map();
 
 export function repoRoot(cwd = process.cwd()) {
-  if (repoRootCache.has(cwd)) return repoRootCache.get(cwd);
-  const r = sh('git', ['rev-parse', '--show-toplevel'], { cwd });
-  const root = r.code === 0 && r.out ? path.normalize(r.out) : path.resolve(cwd);
-  repoRootCache.set(cwd, root);
+  const key = path.resolve(cwd || process.cwd());
+  if (repoRootCache.has(key)) return repoRootCache.get(key);
+  const r = sh('git', ['rev-parse', '--show-toplevel'], { cwd: key });
+  const root = r.code === 0 && r.out ? path.normalize(r.out) : key;
+  repoRootCache.set(key, root);
   return root;
 }
 
+export function workspaceStateDirPath(root = repoRoot()) {
+  return workspaceTrajectoryDir(root);
+}
+
 export function workspaceStateDir(root = repoRoot()) {
-  const dir = workspaceTrajectoryDir(root);
+  const dir = workspaceStateDirPath(root);
   fs.mkdirSync(path.join(dir, 'jobs'), { recursive: true });
   return dir;
 }
 
-function stateFilePath(root = repoRoot()) {
-  return path.join(workspaceStateDir(root), 'state.json');
+function stateFilePath(root = repoRoot(), { ensureDir = false } = {}) {
+  const dir = ensureDir ? workspaceStateDir(root) : workspaceStateDirPath(root);
+  return path.join(dir, 'state.json');
 }
 
 function lockDirPath(root = repoRoot()) {
@@ -35,7 +41,7 @@ function lockDirPath(root = repoRoot()) {
 }
 
 export function loadState(root = repoRoot()) {
-  const file = stateFilePath(root);
+  const file = stateFilePath(root, { ensureDir: false });
   let raw;
   try {
     raw = readTextRetry(file);
@@ -64,6 +70,7 @@ export function pidAlive(pid) {
 }
 
 export function liveJobStatus(job) {
+  if (!job) return 'error';
   if (TERMINAL_STATUSES.has(job.status)) return job.status;
   if (job.result_file) {
     try {
@@ -72,14 +79,36 @@ export function liveJobStatus(job) {
     } catch {}
   }
   if (pidAlive(job.pid)) return 'running';
-  return !job.spec_file && fs.existsSync(job.result_file) ? 'done' : 'crashed';
+  if (job.pid == null && job.started_at) {
+    const ageMs = Date.now() - Date.parse(job.started_at);
+    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 10000) return 'running';
+  }
+  return !job.spec_file && job.result_file && fs.existsSync(job.result_file) ? 'done' : 'crashed';
+}
+
+export function inferFallbackFinishedAt(job) {
+  if (job.finished_at) return job.finished_at;
+  if (job.progress_file) {
+    try {
+      const p = JSON.parse(readTextRetry(job.progress_file));
+      if (p?.last_event_at) return p.last_event_at;
+    } catch {}
+  }
+  for (const f of [job.events_file, job.log_file, job.spec_file]) {
+    if (!f) continue;
+    try {
+      const st = fs.statSync(f);
+      if (st?.mtime) return st.mtime.toISOString();
+    } catch {}
+  }
+  return job.started_at || new Date().toISOString();
 }
 
 export function refreshJobs(state) {
   for (const job of state.jobs || []) job.status = liveJobStatus(job);
 }
 
-function unlinkJobArtifacts(old) {
+export function unlinkJobArtifacts(old) {
   const artifacts = [
     old.spec_file,
     old.spec_file ? `${old.spec_file}.cancel` : null,
@@ -95,6 +124,46 @@ function unlinkJobArtifacts(old) {
       fs.unlinkSync(f);
     } catch {}
   }
+}
+
+export function reconcileDeadJobs(root = repoRoot(), { removeCrashed = false, removeAllEnded = false } = {}) {
+  const file = stateFilePath(root, { ensureDir: false });
+  if (!fs.existsSync(file)) return { reconciled: 0, removed: 0, jobs: [] };
+  return updateState((state) => {
+    let reconciled = 0;
+    let removed = 0;
+    const kept = [];
+    for (const job of state.jobs || []) {
+      const live = liveJobStatus(job);
+      if (job.status !== live) {
+        job.status = live;
+        if (TERMINAL_STATUSES.has(live)) {
+          if (!job.finished_at) job.finished_at = inferFallbackFinishedAt(job);
+          if (live === 'crashed' && !job.reason) {
+            job.reason = job.worker_started_at ? 'worker_crashed' : 'worker_terminated_at_startup';
+          }
+          syncPlanSubtaskForJob(state, job);
+          reconciled += 1;
+        }
+      } else if (live === 'crashed' && !job.finished_at) {
+        job.finished_at = inferFallbackFinishedAt(job);
+        job.reason ||= job.worker_started_at ? 'worker_crashed' : 'worker_terminated_at_startup';
+        reconciled += 1;
+      }
+
+      const shouldRemove =
+        (removeCrashed && live === 'crashed') ||
+        (removeAllEnded && live !== 'running');
+      if (shouldRemove) {
+        unlinkJobArtifacts(job);
+        removed += 1;
+      } else {
+        kept.push(job);
+      }
+    }
+    state.jobs = kept;
+    return { reconciled, removed, total: kept.length };
+  }, root);
 }
 
 function pruneOldJobs(jobs) {
@@ -115,7 +184,7 @@ function pruneOldPlans(plans) {
 
 export function updateState(mutator, root = repoRoot()) {
   const lock = lockDirPath(root);
-  const file = stateFilePath(root);
+  const file = stateFilePath(root, { ensureDir: true });
   return withStateLock(lock, () => {
     const state = loadState(root);
     state.jobs ||= [];
