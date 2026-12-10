@@ -49,6 +49,13 @@ export const BUILTIN_CONFIG = {
       astra: 'gpt-6.2-astra',
       luna: 'gpt-6-luna',
     },
+    openai: {
+      '5.4': 'gpt-5.4',
+      '5.2-codex': 'gpt-5.2-codex',
+      '5.1-codex': 'gpt-5.1-codex',
+      '5': 'gpt-5',
+      mini: 'gpt-5-mini',
+    },
     claude: {
       sonnet: 'sonnet',
       opus: 'opus',

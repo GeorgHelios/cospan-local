@@ -7,7 +7,7 @@ import path from 'node:path';
  * DeepSeek Harness, Claude Code, and Antigravity's native subagents (`invoke_subagent`).
  */
 
-export const HARNESS_IDS = ['codex', 'dsh', 'claude'];
+export const HARNESS_IDS = ['codex', 'openai', 'dsh', 'claude'];
 
 export const NATIVE_SUBAGENT_MODEL_TIERS = [
   { value: 'inherit', label: 'Inherit（继承主对话模型）', hintZh: '与当前主对话使用相同模型' },
@@ -270,10 +270,57 @@ const CLAUDE_SPEEDS_FAST = [
 ];
 const CLAUDE_SPEEDS_STD = [makeSpeedOption('standard', '该模型仅支持标准速度', '标准模式')];
 
+const OPENAI_API_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'inherit'].map((e) => makeEffortOption(e));
+const OPENAI_API_SPEEDS = [
+  makeSpeedOption('standard', '标准 API 速度与常规计费', 'service_tier="default"'),
+  makeSpeedOption('fast', 'Priority 加速响应（API 计费提高）', 'service_tier="fast"'),
+  makeSpeedOption('inherit', '不传覆盖参数，跟随默认', '跟随默认'),
+];
+
+function buildOpenAiApiModels(codexLiveModels) {
+  const curated = [
+    { value: 'gpt-5.4', label: 'GPT-5.4 (gpt-5.4)', defaultEffort: 'high' },
+    { value: 'gpt-5.2-codex', label: 'GPT-5.2 Codex (gpt-5.2-codex)', defaultEffort: 'high' },
+    { value: 'gpt-5.1-codex', label: 'GPT-5.1 Codex (gpt-5.1-codex)', defaultEffort: 'high' },
+    { value: 'gpt-5', label: 'GPT-5 (gpt-5)', defaultEffort: 'medium' },
+    { value: 'gpt-5-mini', label: 'GPT-5 Mini (gpt-5-mini)', defaultEffort: 'low' },
+    { value: 'o3', label: 'o3 (o3)', defaultEffort: 'high' },
+    { value: 'o4-mini', label: 'o4-mini (o4-mini)', defaultEffort: 'medium' },
+    { value: 'gpt-4.1', label: 'GPT-4.1 (gpt-4.1)', defaultEffort: 'medium' },
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const m of curated) {
+    seen.add(m.value);
+    out.push({
+      value: m.value,
+      label: m.label,
+      defaultEffort: m.defaultEffort,
+      efforts: OPENAI_API_EFFORTS,
+      speedTiers: OPENAI_API_SPEEDS,
+    });
+  }
+  if (Array.isArray(codexLiveModels)) {
+    for (const m of codexLiveModels) {
+      if (!m?.value || m.value === 'inherit' || seen.has(m.value)) continue;
+      seen.add(m.value);
+      out.push({
+        value: m.value,
+        label: m.label,
+        defaultEffort: m.defaultEffort || 'medium',
+        efforts: m.efforts || OPENAI_API_EFFORTS,
+        speedTiers: m.speedTiers || OPENAI_API_SPEEDS,
+      });
+    }
+  }
+  return out;
+}
+
 export function buildLiveHarnessCatalog() {
   const codexLive = readLiveCodexModels();
   const codexModels = codexLive || buildFallbackCodexModels();
   const codexAuth = detectCodexAuthSummary();
+  const openAiApiModels = buildOpenAiApiModels(codexLive);
 
   return {
     codex: {
@@ -300,6 +347,33 @@ export function buildLiveHarnessCatalog() {
         askModel: 'gpt-6.2-sol',
         askEffort: 'low',
         profiles: structuredClone(DEFAULT_CODEX_PROFILES),
+      },
+    },
+    openai: {
+      id: 'openai',
+      name: 'OpenAI API',
+      shortName: 'openai',
+      vendor: 'OpenAI API 余额直连（底层走 Codex CLI，保留读写文件与跑命令能力）',
+      accent: '#10B981',
+      primaryCallable: true,
+      supportsProfiles: false,
+      supportsApiKey: true,
+      liveCatalogSynced: false,
+      billingInfoZh: 'OpenAI API 余额计费（与 Codex 订阅隔离）',
+      billingMode: 'api_key',
+      supportsSpeed: true,
+      models: openAiApiModels,
+      defaultConfig: {
+        enabled: true,
+        model: 'gpt-5.2-codex',
+        effort: 'high',
+        speed: 'standard',
+        quietReport: true,
+        permissions: 'unrestricted',
+        baseUrl: '',
+        specialty: '使用个人 OpenAI API 余额执行编码、审查与复杂推理（与 Codex 订阅额度隔离）',
+        askModel: 'gpt-5-mini',
+        askEffort: 'low',
       },
     },
     dsh: {
@@ -455,6 +529,7 @@ export function normalizeModelEffortAndSpeed(
 
 export const TARGET_MODEL_SHORTCUTS = {
   codex: ['sol', 'terra', 'astra', 'luna'],
+  openai: ['gpt-5.4', 'gpt-5.2-codex', 'gpt-5.1-codex', 'gpt-5', 'gpt-5-mini', 'o3', 'o4-mini', 'gpt-4.1'],
   claude: ['sonnet', 'opus', 'haiku', 'fable'],
   dsh: ['flash', 'pro', 'v4.1-flash', 'v4-pro'],
 };

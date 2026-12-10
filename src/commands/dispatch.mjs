@@ -110,7 +110,7 @@ function printInlineJobFinished(job, root, asJson = false) {
 }
 
 export async function cmdSend(opts) {
-  if (!opts.to) die('requires `--to <codex[:profile]|dsh|claude|agy>`');
+  if (!opts.to) die('requires `--to <codex[:profile]|openai|dsh|claude|agy>`');
   validatePermissionsFlags(opts);
   const prompt = readTaskPrompt(opts);
   const timeout = validateSendTimeout(opts.timeout);
@@ -176,7 +176,7 @@ export async function cmdRun(opts) {
 export const cmdDispatch = cmdSend;
 
 export function cmdAsk(opts) {
-  if (!opts.to) die('`ask` requires `--to <codex[:profile]|dsh|claude|agy>`');
+  if (!opts.to) die('`ask` requires `--to <codex[:profile]|openai|dsh|claude|agy>`');
   validatePermissionsFlags(opts);
   const cwd = resolveCommandCwd(opts);
   const workspace = repoRoot(cwd);
@@ -228,8 +228,17 @@ export function cmdAsk(opts) {
     permissions,
   });
   const spawnCmd = buildSpawnCommand(binary, inv.args);
+  let childEnv = process.env;
+  if (typeof driver.buildEnv === 'function') {
+    try {
+      childEnv = driver.buildEnv({ config, workspace });
+    } catch (err) {
+      die(err?.message || `failed to prepare environment for "${driver.id}"`);
+    }
+  }
   const r = spawnSync(spawnCmd.cmd, spawnCmd.args, {
     cwd: inv.cwd || workspace,
+    env: childEnv,
     input: inv.stdinText !== null ? inv.stdinText : undefined,
     encoding: 'utf8',
     timeout: timeoutMs + 15000,

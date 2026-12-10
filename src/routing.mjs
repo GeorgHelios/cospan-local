@@ -7,6 +7,7 @@ import {
   NATIVE_SUBAGENT_WORKSPACES,
   normalizeModelEffortAndSpeed,
 } from './harness-catalog.mjs';
+import { getOpenAiSecretStatus } from './secrets.mjs';
 import { discoverAllTargets, loadEffectiveConfig } from './targets.mjs';
 
 /**
@@ -167,6 +168,19 @@ export function buildRoutingSummary({
     const modelCaps = getModelCapabilities(id, selectedModel, catalog);
     const clamped = normalizeModelEffortAndSpeed(id, selectedModel, cfg.effort, cfg.speed, catalog);
     const profiles = meta.supportsProfiles ? buildEnrichedProfilesMap(id, cfg, catalog) : null;
+    const apiSecret = id === 'openai' ? getOpenAiSecretStatus() : null;
+    const billingInfoZh =
+      id === 'openai'
+        ? apiSecret?.configured
+          ? `🔑 OpenAI API 余额计费（已配置 ${apiSecret.masked}）`
+          : '⚠️ 尚未配置 OpenAI API Key（请填写后使用）'
+        : meta.billingInfoZh || '';
+    const billingMode =
+      id === 'openai'
+        ? apiSecret?.configured
+          ? 'api_key'
+          : 'missing_key'
+        : meta.billingMode || null;
 
     harnesses[id] = {
       id,
@@ -175,9 +189,10 @@ export function buildRoutingSummary({
       accent: meta.accent,
       primaryCallable: Boolean(meta.primaryCallable),
       supportsProfiles: Boolean(meta.supportsProfiles),
+      supportsApiKey: Boolean(meta.supportsApiKey),
       liveCatalogSynced: Boolean(meta.liveCatalogSynced),
-      billingInfoZh: meta.billingInfoZh || '',
-      billingMode: meta.billingMode || null,
+      billingInfoZh,
+      billingMode,
       installed: targetInfo.installed,
       binary: targetInfo.binary,
       version: targetInfo.version,
@@ -189,6 +204,14 @@ export function buildRoutingSummary({
       quietReport: cfg.quietReport !== undefined ? Boolean(cfg.quietReport) : Boolean(meta.defaultConfig.quietReport),
       permissions: cfg.permissions || config.permissions || 'unrestricted',
       provider: cfg.provider || null,
+      ...(id === 'openai'
+        ? {
+            baseUrl: cfg.baseUrl || '',
+            apiKeyConfigured: Boolean(apiSecret?.configured),
+            apiKeyMasked: apiSecret?.masked || '',
+            apiKeySource: apiSecret?.source || 'none',
+          }
+        : {}),
       specialty: cfg.specialty ?? meta.defaultConfig.specialty ?? '',
       models: meta.models,
       activeEfforts: modelCaps.efforts,

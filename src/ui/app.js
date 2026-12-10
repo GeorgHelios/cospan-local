@@ -20,6 +20,16 @@
     expandedJobs: new Set(),
     jobDetails: new Map(),
     customModelInputs: {},
+    openAiKeyDraft: '',
+    collapsed: new Set(
+      (() => {
+        try {
+          return JSON.parse(window.localStorage.getItem('cl-collapsed') || '[]');
+        } catch {
+          return [];
+        }
+      })()
+    ),
   };
 
   function el(tag, className, text) {
@@ -227,8 +237,14 @@
       codex && codex.installed && codex.enabled
         ? Object.values(codex.profiles || {}).filter((p) => p.enabled).length
         : 0;
+    const openai = state.settings?.harnesses?.openai;
+    const openAiReady = Boolean(openai && openai.installed && openai.enabled && openai.apiKeyConfigured);
     textWrap.appendChild(
-      el('div', 'cl-brand-sub', `原生子对话 ${nativeCount} 档 · Codex 细分 ${codexProfileCount} 档`)
+      el(
+        'div',
+        'cl-brand-sub',
+        `原生子对话 ${nativeCount} 档 · Codex ${codexProfileCount} 档${openAiReady ? ' · OpenAI API 就绪' : ''}`
+      )
     );
     brand.appendChild(textWrap);
 
@@ -370,6 +386,7 @@
     }
 
     hostCard.appendChild(subList);
+    makeCollapsible(hostCard, 'native');
     body.appendChild(hostCard);
   }
 
@@ -681,6 +698,7 @@
     }
 
     card.appendChild(profList);
+    makeCollapsible(card, 'codex');
     body.appendChild(card);
   }
 
@@ -739,6 +757,272 @@
         savePatch({ harnesses: { [h.id]: { speed: val } } }, `${h.id} 速度设为 ${lbl}`);
       },
     });
+    return makeCollapsible(card, h.id);
+  }
+
+  async function handleSaveOpenAiKey(apiKey, toastMsg) {
+    state.saving = true;
+    try {
+      state.settings = await bridge.saveOpenAiApiKey(apiKey);
+      state.openAiKeyDraft = '';
+      state.error = '';
+      showToast(`✓ ${toastMsg}`);
+    } catch (err) {
+      state.error = err?.message || '保存 API Key 失败';
+    } finally {
+      state.saving = false;
+      render();
+    }
+  }
+
+  function renderOpenAiApiCard(body, openai) {
+    const card = el('div', `cl-card ${openai.enabled ? '' : 'disabled-card'}`);
+
+    const head = el('div', 'cl-card-head');
+    const titleBox = el('div', 'cl-harness-title');
+    const dot = el('span', 'cl-dot');
+    dot.style.background = openai.accent || '#10B981';
+    const names = el('div');
+    names.appendChild(el('div', 'cl-h-name', 'OpenAI API（独立 API 余额直连）'));
+    names.appendChild(el('div', 'cl-h-vendor', '与 Codex 订阅隔离，直接消耗 API 余额，完整保留读写代码与跑命令能力'));
+    titleBox.append(dot, names);
+
+    const rightBox = el('div', 'cl-header-actions');
+    const pillClass = !openai.installed
+      ? 'cl-pill-miss'
+      : openai.apiKeyConfigured
+        ? 'cl-pill-ok'
+        : 'cl-pill-warn';
+    const pillText = !openai.installed
+      ? '需 Codex CLI'
+      : openai.apiKeyConfigured
+        ? '已就绪 · API Key'
+        : '待填 API Key';
+    rightBox.append(
+      el('span', `cl-pill ${pillClass}`, pillText),
+      renderSwitch(openai.enabled, (checked) => {
+        savePatch({ harnesses: { openai: { enabled: checked } } }, `OpenAI API 已${checked ? '启用' : '禁用'}`);
+      })
+    );
+    head.append(titleBox, rightBox);
+    card.appendChild(head);
+
+    // Billing status badge
+    const metaRow = el('div', 'cl-meta-row');
+    if (openai.billingInfoZh) {
+      metaRow.appendChild(
+        el(
+          'span',
+          `cl-pill ${openai.apiKeyConfigured ? 'cl-pill-ok' : 'cl-pill-warn'}`,
+          openai.billingInfoZh
+        )
+      );
+    }
+    metaRow.appendChild(el('span', 'cl-pill cl-pill-info cl-mono', '--to openai'));
+    card.appendChild(metaRow);
+
+    // API Key & Base URL subcard
+    const credBox = el('div', 'cl-subcard');
+    const keyField = el('div', 'cl-field');
+    keyField.appendChild(
+      el(
+        'label',
+        'cl-label',
+        openai.apiKeyConfigured
+          ? `OpenAI API Key（当前：${openai.apiKeyMasked}${openai.apiKeySource === 'env' ? ' · 来自环境变量' : ' · 已安全存于本机 secrets.json'}）`
+          : 'OpenAI API Key（仅存于本机 ~/.cospan-local/secrets.json，绝不写入项目仓库）'
+      )
+    );
+    const keyRow = el('div', 'cl-field-row');
+    const keyInput = el('input', 'cl-input cl-mono');
+    keyInput.type = 'password';
+    keyInput.autocomplete = 'off';
+    keyInput.placeholder = openai.apiKeyConfigured
+      ? '输入新的 sk-... 可覆盖当前 Key'
+      : '粘贴你的 OpenAI API Key (sk-...)';
+    keyInput.value = state.openAiKeyDraft;
+    keyInput.addEventListener('input', () => {
+      state.openAiKeyDraft = keyInput.value;
+    });
+
+    const saveKeyBtn = el('button', 'cl-btn cl-btn-primary cl-btn-sm', '保存 Key');
+    saveKeyBtn.type = 'button';
+    saveKeyBtn.disabled = state.saving;
+    saveKeyBtn.addEventListener('click', () => {
+      const val = state.openAiKeyDraft.trim();
+      if (!val) {
+        showToast('请先粘贴 OpenAI API Key');
+        return;
+      }
+      void handleSaveOpenAiKey(val, 'OpenAI API Key 已保存');
+    });
+    keyRow.append(keyInput, saveKeyBtn);
+
+    if (openai.apiKeyConfigured && openai.apiKeySource === 'secrets_file') {
+      const clearKeyBtn = el('button', 'cl-btn cl-btn-danger cl-btn-sm', '清除');
+      clearKeyBtn.type = 'button';
+      clearKeyBtn.disabled = state.saving;
+      clearKeyBtn.addEventListener('click', () => {
+        void handleSaveOpenAiKey('', '已清除本地 OpenAI API Key');
+      });
+      keyRow.appendChild(clearKeyBtn);
+    }
+    keyField.appendChild(keyRow);
+    credBox.appendChild(keyField);
+
+    const urlField = el('div', 'cl-field');
+    urlField.appendChild(el('label', 'cl-label', 'Base URL（可选，留空直连官方 https://api.openai.com/v1）'));
+    const urlInput = el('input', 'cl-input cl-mono');
+    urlInput.placeholder = 'https://api.openai.com/v1（或中转站 URL）';
+    urlInput.value = openai.baseUrl || '';
+    urlInput.addEventListener('change', () => {
+      savePatch(
+        { harnesses: { openai: { baseUrl: urlInput.value.trim() } } },
+        urlInput.value.trim() ? 'OpenAI Base URL 已更新' : '已恢复官方 API 地址'
+      );
+    });
+    urlField.appendChild(urlInput);
+    credBox.appendChild(urlField);
+    card.appendChild(credBox);
+
+    // Silent Worker Mode Toggle
+    const quietBox = el('div', `cl-quiet-box ${openai.quietReport ? '' : 'is-off'}`);
+    const quietMeta = el('div', 'cl-fast-meta');
+    quietMeta.append(
+      el('div', 'cl-fast-title', '🤫 静默干活模式（推荐开启）'),
+      el(
+        'div',
+        'cl-fast-desc',
+        openai.quietReport
+          ? '专注写代码与跑验证，仅回 ≤5 行极简回执，减少输出 token 消耗。'
+          : '已关闭：返回常规详细文本报告。'
+      )
+    );
+    quietBox.append(
+      quietMeta,
+      renderSwitch(openai.quietReport, (checked) => {
+        savePatch(
+          { harnesses: { openai: { quietReport: checked } } },
+          `OpenAI API 静默模式已${checked ? '开启' : '关闭'}`
+        );
+      })
+    );
+    card.appendChild(quietBox);
+
+    // Model selector + custom model ID input
+    const mField = el('div', 'cl-field');
+    mField.appendChild(el('label', 'cl-label', '绑定模型 (OpenAI API Model)'));
+    const mSel = el('select', 'cl-select');
+    const knownModels = openai.models || [];
+    const hasCurrent = knownModels.some((m) => m.value === openai.model);
+    if (openai.model && !hasCurrent) {
+      const customOpt = document.createElement('option');
+      customOpt.value = openai.model;
+      customOpt.textContent = `${openai.model} (自定义)`;
+      customOpt.selected = true;
+      mSel.appendChild(customOpt);
+    }
+    for (const m of knownModels) {
+      const o = document.createElement('option');
+      o.value = m.value;
+      o.textContent = m.label;
+      if (openai.model === m.value) o.selected = true;
+      mSel.appendChild(o);
+    }
+    mSel.addEventListener('change', () => {
+      savePatch({ harnesses: { openai: { model: mSel.value } } }, `OpenAI API 模型切换为 ${mSel.value}`);
+    });
+    mField.appendChild(mSel);
+
+    const customRow = el('div', 'cl-field-row');
+    const customIn = el('input', 'cl-input cl-mono');
+    customIn.placeholder = '或输入任意自定义 Model ID（如 gpt-5.4 / o3）';
+    customIn.value = state.customModelInputs.openai || '';
+    customIn.addEventListener('input', () => {
+      state.customModelInputs.openai = customIn.value;
+    });
+    const applyModelBtn = el('button', 'cl-btn cl-btn-sm', '应用模型');
+    applyModelBtn.type = 'button';
+    applyModelBtn.addEventListener('click', () => {
+      const val = (state.customModelInputs.openai || '').trim();
+      if (!val) return;
+      state.customModelInputs.openai = '';
+      savePatch({ harnesses: { openai: { model: val } } }, `OpenAI API 模型设为 ${val}`);
+    });
+    customRow.append(customIn, applyModelBtn);
+    mField.appendChild(customRow);
+    card.appendChild(mField);
+
+    renderEffortAndSpeedControls({
+      container: card,
+      efforts: openai.activeEfforts,
+      selectedEffort: openai.effort,
+      speedTiers: openai.activeSpeedTiers,
+      selectedSpeed: openai.speed,
+      onEffortChange: (val, lbl) => {
+        savePatch({ harnesses: { openai: { effort: val } } }, `OpenAI API 思考强度设为 ${lbl}`);
+      },
+      onSpeedChange: (val, lbl) => {
+        savePatch({ harnesses: { openai: { speed: val } } }, `OpenAI API 速度设为 ${lbl}`);
+      },
+    });
+
+    // Permissions
+    const permField = el('div', 'cl-field');
+    permField.appendChild(el('label', 'cl-label', '执行权限'));
+    const permSel = el('select', 'cl-select');
+    for (const [val, label] of [
+      ['unrestricted', 'Unrestricted (免确认执行)'],
+      ['restricted', 'Restricted (受限沙箱)'],
+    ]) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = label;
+      if (openai.permissions === val) o.selected = true;
+      permSel.appendChild(o);
+    }
+    permSel.addEventListener('change', () => {
+      savePatch({ harnesses: { openai: { permissions: permSel.value } } }, 'OpenAI API 权限模式已更新');
+    });
+    permField.appendChild(permSel);
+    card.appendChild(permField);
+
+    // Specialty
+    const spField = el('div', 'cl-field');
+    spField.appendChild(el('label', 'cl-label', '适用任务（主对话据此决定何时派给 OpenAI API）'));
+    const spInput = el('input', 'cl-input');
+    spInput.value = openai.specialty || '';
+    spInput.addEventListener('change', () => {
+      savePatch({ harnesses: { openai: { specialty: spInput.value } } }, 'OpenAI API 分工已更新');
+    });
+    spField.appendChild(spInput);
+    card.appendChild(spField);
+
+    makeCollapsible(card, 'openai');
+    body.appendChild(card);
+  }
+
+  function makeCollapsible(card, key) {
+    const head = card.querySelector(':scope > .cl-card-head');
+    if (!head) return card;
+    const wrap = el('div', 'cl-collapse-body');
+    for (const n of Array.from(card.childNodes).filter((x) => x !== head)) wrap.appendChild(n);
+    const isCollapsed = state.collapsed.has(key);
+    wrap.style.display = isCollapsed ? 'none' : '';
+    const btn = el('button', 'cl-btn cl-btn-sm', isCollapsed ? '展开 ▾' : '折叠 ▴');
+    btn.type = 'button';
+    btn.addEventListener('click', () => {
+      if (state.collapsed.has(key)) state.collapsed.delete(key);
+      else state.collapsed.add(key);
+      try {
+        window.localStorage.setItem('cl-collapsed', JSON.stringify([...state.collapsed]));
+      } catch {}
+      render();
+    });
+    const actions = head.querySelector('.cl-header-actions');
+    if (actions) actions.insertBefore(btn, actions.firstChild);
+    else head.appendChild(btn);
+    card.appendChild(wrap);
     return card;
   }
 
@@ -749,9 +1033,12 @@
     if (harnesses.codex) {
       renderCodexProfilesCard(body, harnesses.codex);
     }
+    if (harnesses.openai) {
+      renderOpenAiApiCard(body, harnesses.openai);
+    }
 
     // Other external harnesses (dsh, claude) — collapsed when disabled or not installed
-    const others = Object.values(harnesses).filter((h) => h.id !== 'codex');
+    const others = Object.values(harnesses).filter((h) => h.id !== 'codex' && h.id !== 'openai');
     if (others.length) {
       const summaryLabels = others
         .map((h) => `${h.id} · ${!h.installed ? '未安装' : h.enabled ? '已启用' : '已禁用'}`)
@@ -959,6 +1246,9 @@
   }
 
   function render() {
+    const prevBody = appEl.querySelector('.cl-body');
+    const prevScroll = prevBody ? prevBody.scrollTop : 0;
+    const prevTab = appEl.dataset.tab;
     appEl.textContent = '';
     if (state.loading) {
       appEl.appendChild(el('div', 'cl-loading', '正在加载 Cospan Local 控制面板…'));
@@ -970,6 +1260,8 @@
     if (state.tab === 'harnesses') renderHarnessesTab(body);
     else renderBoardTab(body);
     appEl.appendChild(body);
+    appEl.dataset.tab = state.tab;
+    if (prevTab === state.tab && prevScroll) body.scrollTop = prevScroll;
   }
 
   bridge.subscribe(() => {

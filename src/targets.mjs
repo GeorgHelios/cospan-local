@@ -76,6 +76,20 @@ const CANDIDATE_SPECS = {
       '/Applications/Codex.app/Contents/Resources/codex',
     ],
   },
+  openai: {
+    envVar: 'CODEX_BIN',
+    binName: 'codex',
+    winProgramSubpaths: [
+      ['OpenAI', 'Codex', 'bin', 'codex'],
+      ['Codex', 'bin', 'codex'],
+    ],
+    posixFallbacks: (home) => [
+      '/opt/homebrew/bin/codex',
+      path.join(home, '.local', 'bin', 'codex'),
+      '/usr/local/bin/codex',
+      '/Applications/Codex.app/Contents/Resources/codex',
+    ],
+  },
   claude: {
     envVar: 'CLAUDE_BIN',
     binName: 'claude',

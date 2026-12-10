@@ -113,6 +113,13 @@
         body: JSON.stringify(patch),
       });
     },
+    saveOpenAiApiKey(apiKey) {
+      return fetchJson(withWorkspaceQuery('/api/secrets/openai'), {
+        method: 'PUT',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ apiKey: String(apiKey || '') }),
+      });
+    },
     resetSettings() {
       return fetchJson(withWorkspaceQuery('/api/settings/reset'), {
         method: 'POST',

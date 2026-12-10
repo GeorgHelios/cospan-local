@@ -9,6 +9,7 @@ import {
   normalizeModelEffortAndSpeed,
 } from '../harness-catalog.mjs';
 import { buildRoutingSummary } from '../routing.mjs';
+import { saveOpenAiApiKey } from '../secrets.mjs';
 import {
   cancelBoardJob,
   cleanBoardCrashedJobs,
@@ -150,6 +151,16 @@ function sanitizeSettingsPatch(body, workspace) {
       if (id === 'dsh' && typeof incoming.provider === 'string' && incoming.provider.trim()) {
         next.provider = incoming.provider.trim();
       }
+      if (id === 'openai' && typeof incoming.baseUrl === 'string') {
+        const trimmedUrl = incoming.baseUrl.trim();
+        if (!trimmedUrl) {
+          next.baseUrl = '';
+        } else if (/^https?:\/\/\S+$/i.test(trimmedUrl)) {
+          next.baseUrl = trimmedUrl.slice(0, 300);
+        } else {
+          throw new Error('OpenAI Base URL must start with http:// or https://');
+        }
+      }
 
       if (incoming.profiles && typeof incoming.profiles === 'object' && catalog[id]?.supportsProfiles) {
         next.profiles = {};
@@ -257,6 +268,22 @@ export function createSidecarRequestHandler({ token, workspaceFallback } = {}) {
         saveGlobalConfig(patch);
         const summary = buildRoutingSummary({ workspaceRoot: workspace, probeVersion: false });
         sendJson(res, 200, { ok: true, saved: true, ...summary });
+        return;
+      }
+
+      if (req.method === 'PUT' && url.pathname === '/api/secrets/openai') {
+        const body = await readJsonBody(req);
+        const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+        saveOpenAiApiKey(apiKey);
+        const summary = buildRoutingSummary({ workspaceRoot: workspace, probeVersion: false });
+        sendJson(res, 200, { ok: true, saved: true, cleared: !apiKey, ...summary });
+        return;
+      }
+
+      if (req.method === 'DELETE' && url.pathname === '/api/secrets/openai') {
+        saveOpenAiApiKey('');
+        const summary = buildRoutingSummary({ workspaceRoot: workspace, probeVersion: false });
+        sendJson(res, 200, { ok: true, cleared: true, ...summary });
         return;
       }
 

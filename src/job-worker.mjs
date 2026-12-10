@@ -87,6 +87,13 @@ function prepareJobSpecAndRecord({
   const resolvedCwd = path.resolve(cwd || process.cwd());
   const root = repoRoot(resolvedCwd);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+  if (typeof driver.buildEnv === 'function') {
+    try {
+      driver.buildEnv({ config, workspace: root });
+    } catch (err) {
+      die(err?.message || `failed to prepare environment for "${driver.id}"`);
+    }
+  }
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, speed, config, prior });
   const id = makeJobId(driver.id);
@@ -97,7 +104,7 @@ function prepareJobSpecAndRecord({
     quiet_report:
       typeof config?.defaults?.[driver.id]?.quietReport === 'boolean'
         ? config.defaults[driver.id].quietReport
-        : driver.id === 'codex',
+        : driver.id === 'codex' || driver.id === 'openai',
     permissions: effectivePermissions,
     raw: Boolean(raw),
     model: resolvedCfg.model,
@@ -261,6 +268,11 @@ export async function executeJobWorker(jobId, { root = repoRoot(), inlineLogFile
       conversationId: spec.conversation_id,
     });
     const spawnCmd = buildSpawnCommand(spec.binary, inv.args);
+    const { config: workerConfig } = loadEffectiveConfig({ workspaceRoot: spec.root });
+    const childEnv =
+      typeof driver.buildEnv === 'function'
+        ? driver.buildEnv({ config: workerConfig, workspace: spec.root })
+        : process.env;
     const rememberSession = (convId) => {
       updateState((state) => {
         const j = state.jobs.find((x) => x.id === jobId);
@@ -280,6 +292,7 @@ export async function executeJobWorker(jobId, { root = repoRoot(), inlineLogFile
       windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
       stdinText: inv.stdinText,
       cwd: inv.cwd || spec.cwd,
+      env: childEnv,
       job,
       budget: durationToMs(spec.timeout),
       signal: controller.signal,

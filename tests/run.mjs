@@ -364,3 +364,73 @@ test('dead zombie running jobs reconcile to crashed with Job Object hint and cle
   assert.equal(parsed.board.jobs.length, 0);
   assert.equal(fs.existsSync(specFile), false);
 });
+
+test('openai API harness stores key in secrets.json, masks it in API, and isolates CODEX_HOME', async () => {
+  const { openaiDriver } = await import('../src/drivers/openai.mjs');
+  const { openAiCodexHomeDir, secretsFilePath } = await import('../src/secrets.mjs');
+  const prevEnvKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+
+  try {
+    resetGlobalConfig();
+    assert.throws(() => openaiDriver.buildEnv({}), /OpenAI API key is not configured/);
+
+    const handler = createSidecarRequestHandler({ token: 'tok3', workspaceFallback: tmpHome });
+    const fakeKey = 'sk-proj-testkey1234567890abcd';
+    const saveKeyRes = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/secrets/openai',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'tok3' },
+      body: { apiKey: fakeKey },
+    });
+    assert.equal(saveKeyRes.status, 200);
+    assert.equal(saveKeyRes.body.includes(fakeKey), false, 'raw API key must never be returned in HTTP body');
+    const summaryAfterSave = JSON.parse(saveKeyRes.body);
+    assert.equal(summaryAfterSave.harnesses.openai.apiKeyConfigured, true);
+    assert.equal(summaryAfterSave.harnesses.openai.apiKeyMasked, 'sk-proj...abcd');
+    assert.ok(fs.existsSync(secretsFilePath()));
+
+    // Save custom Base URL + model
+    const saveCfgRes = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/settings',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'tok3' },
+      body: {
+        harnesses: {
+          openai: {
+            baseUrl: 'https://proxy.example.com/v1',
+            model: 'gpt-5.4',
+            effort: 'high',
+            speed: 'standard',
+          },
+        },
+      },
+    });
+    assert.equal(saveCfgRes.status, 200);
+    const summaryAfterCfg = JSON.parse(saveCfgRes.body);
+    assert.equal(summaryAfterCfg.harnesses.openai.baseUrl, 'https://proxy.example.com/v1');
+    assert.equal(summaryAfterCfg.harnesses.openai.model, 'gpt-5.4');
+
+    // Verify isolated CODEX_HOME env & auth.json
+    const env = openaiDriver.buildEnv({});
+    assert.equal(env.OPENAI_API_KEY, fakeKey);
+    assert.equal(env.OPENAI_BASE_URL, 'https://proxy.example.com/v1');
+    assert.equal(env.CODEX_HOME, openAiCodexHomeDir());
+    const authJson = JSON.parse(fs.readFileSync(path.join(openAiCodexHomeDir(), 'auth.json'), 'utf8'));
+    assert.equal(authJson.auth_mode, 'apikey');
+    assert.equal(authJson.OPENAI_API_KEY, fakeKey);
+
+    // Clear key
+    const clearRes = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/secrets/openai',
+      headers: { 'X-Sidecar-Token': 'tok3' },
+    });
+    assert.equal(clearRes.status, 200);
+    const summaryAfterClear = JSON.parse(clearRes.body);
+    assert.equal(summaryAfterClear.harnesses.openai.apiKeyConfigured, false);
+    assert.equal(fs.existsSync(path.join(openAiCodexHomeDir(), 'auth.json')), false);
+  } finally {
+    if (prevEnvKey !== undefined) process.env.OPENAI_API_KEY = prevEnvKey;
+  }
+});
