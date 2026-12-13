@@ -11,9 +11,7 @@ function normalizeEffort(effort, fallback) {
   const e = String(effort).toLowerCase();
   if (e === 'inherit') return null;
   if (VALID_EFFORTS.has(e)) return e;
-  throw new Error(
-    `invalid --effort "${effort}" for openai (expected low|medium|high|xhigh|max|inherit)`
-  );
+  throw new Error(`invalid --effort "${effort}" for openai (expected low|medium|high|xhigh|inherit)`);
 }
 
 function normalizeSpeed(speed, fallback) {
@@ -30,54 +28,66 @@ export function resolveOpenAiModelAndEffort({ kind = 'send', model, effort, spee
   const defaults = { ...BUILTIN_CONFIG.defaults.openai, ...(effective?.defaults?.openai || {}) };
   const mappings = { ...(BUILTIN_CONFIG.mappings.openai || {}), ...(effective?.mappings?.openai || {}) };
 
-  const defaultModel = kind === 'ask' ? defaults.askModel || defaults.model || 'gpt-5-mini' : defaults.model || 'gpt-5.2-codex';
+  const defaultModel =
+    kind === 'ask' ? defaults.askModel || defaults.model || 'gpt-5-mini' : defaults.model || 'gpt-5.2-codex';
   const defaultEffort = kind === 'ask' ? defaults.askEffort || 'low' : defaults.effort || 'high';
   const defaultSpeed = defaults.speed || 'standard';
 
   const rawModel = model || defaultModel;
   const resolvedModel =
-    rawModel === 'inherit'
-      ? null
-      : Object.hasOwn(mappings, rawModel)
-        ? mappings[rawModel]
-        : rawModel;
+    rawModel === 'inherit' ? defaultModel : Object.hasOwn(mappings, rawModel) ? mappings[rawModel] : rawModel;
 
   const rawEffort = normalizeEffort(effort, defaultEffort === 'inherit' ? null : defaultEffort);
   const rawSpeed = normalizeSpeed(speed, defaultSpeed);
 
-  if (resolvedModel) {
-    const catalog = buildLiveHarnessCatalog();
-    const clamped = normalizeModelEffortAndSpeed(
-      'openai',
-      resolvedModel,
-      rawEffort || 'inherit',
-      rawSpeed,
-      catalog
-    );
-    return {
-      model: resolvedModel,
-      effort: clamped.effort === 'inherit' ? null : clamped.effort,
-      speed: clamped.speed,
-    };
-  }
-  return { model: null, effort: rawEffort, speed: rawSpeed };
+  const catalog = buildLiveHarnessCatalog();
+  const clamped = normalizeModelEffortAndSpeed('openai', resolvedModel, rawEffort || 'inherit', rawSpeed, catalog);
+  return {
+    model: resolvedModel,
+    effort: clamped.effort === 'inherit' ? null : clamped.effort,
+    speed: clamped.speed,
+  };
 }
 
+function currentBaseUrl() {
+  try {
+    return loadEffectiveConfig().config?.defaults?.openai?.baseUrl || '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * OpenAI API driver: talks to the OpenAI HTTP API directly through a bundled Node runner
+ * (no Codex CLI / Copilot CLI required). Text-only: it cannot read or modify local files.
+ */
 export const openaiDriver = {
   ...codexDriver,
   id: 'openai',
-  displayName: 'OpenAI API (via Codex CLI)',
+  displayName: 'OpenAI API (direct HTTP)',
   supportsSpeed: true,
-  installHint:
-    'OpenAI API mode uses Codex CLI as its local coding engine. Install `@openai/codex` or Codex.app and enter your OpenAI API key in the Cospan Local panel.',
+  installHint: 'OpenAI API mode needs only Node.js and an API key entered in the Cospan Local panel.',
+
+  humanResumeCommand() {
+    return null;
+  },
 
   resolveConfig({ kind = 'send', model, effort, speed, config } = {}) {
     return resolveOpenAiModelAndEffort({ kind, model, effort, speed, config });
   },
 
+  buildInvocation({ prompt, model, effort, speed, workspace, conversationId = null }) {
+    const args = ['--model', model];
+    if (effort) args.push('--effort', effort);
+    if (speed && speed !== 'inherit') args.push('--speed', speed);
+    if (conversationId) args.push('--thread', conversationId);
+    const baseUrl = currentBaseUrl();
+    if (baseUrl) args.push('--base-url', baseUrl);
+    return { args, stdinText: prompt, cwd: workspace };
+  },
+
   buildEnv({ config } = {}) {
     const effective = config || loadEffectiveConfig().config;
-    const baseUrl = effective?.defaults?.openai?.baseUrl || '';
-    return buildOpenAiApiChildEnv({ baseUrl });
+    return buildOpenAiApiChildEnv({ baseUrl: effective?.defaults?.openai?.baseUrl || '' });
   },
 };

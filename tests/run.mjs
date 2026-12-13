@@ -367,7 +367,7 @@ test('dead zombie running jobs reconcile to crashed with Job Object hint and cle
 
 test('openai API harness stores key in secrets.json, masks it in API, and isolates CODEX_HOME', async () => {
   const { openaiDriver } = await import('../src/drivers/openai.mjs');
-  const { openAiCodexHomeDir, secretsFilePath } = await import('../src/secrets.mjs');
+  const { secretsFilePath } = await import('../src/secrets.mjs');
   const prevEnvKey = process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
 
@@ -411,14 +411,10 @@ test('openai API harness stores key in secrets.json, masks it in API, and isolat
     assert.equal(summaryAfterCfg.harnesses.openai.baseUrl, 'https://proxy.example.com/v1');
     assert.equal(summaryAfterCfg.harnesses.openai.model, 'gpt-5.4');
 
-    // Verify isolated CODEX_HOME env & auth.json
+    // Verify env injection (no CLI / CODEX_HOME involved)
     const env = openaiDriver.buildEnv({});
     assert.equal(env.OPENAI_API_KEY, fakeKey);
     assert.equal(env.OPENAI_BASE_URL, 'https://proxy.example.com/v1');
-    assert.equal(env.CODEX_HOME, openAiCodexHomeDir());
-    const authJson = JSON.parse(fs.readFileSync(path.join(openAiCodexHomeDir(), 'auth.json'), 'utf8'));
-    assert.equal(authJson.auth_mode, 'apikey');
-    assert.equal(authJson.OPENAI_API_KEY, fakeKey);
 
     // Clear key
     const clearRes = await invokeHandler(handler, {
@@ -429,8 +425,51 @@ test('openai API harness stores key in secrets.json, masks it in API, and isolat
     assert.equal(clearRes.status, 200);
     const summaryAfterClear = JSON.parse(clearRes.body);
     assert.equal(summaryAfterClear.harnesses.openai.apiKeyConfigured, false);
-    assert.equal(fs.existsSync(path.join(openAiCodexHomeDir(), 'auth.json')), false);
   } finally {
     if (prevEnvKey !== undefined) process.env.OPENAI_API_KEY = prevEnvKey;
+  }
+});
+
+test('openai HTTP runner talks to a Responses endpoint and supports thread continuation', async () => {
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      seen.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        output: [{ type: 'message', content: [{ type: 'output_text', text: `reply-${seen.length}` }] }],
+        usage: { input_tokens: 3, output_tokens: 2 },
+      }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}/v1`;
+  const runner = path.resolve('src/drivers/openai-http-runner.mjs');
+  const run = (extra, prompt) =>
+    new Promise((resolve) => {
+      const p = spawn(process.execPath, [runner, '--model', 'gpt-5', '--base-url', base, ...extra], {
+        env: { ...process.env, OPENAI_API_KEY: 'sk-test' },
+      });
+      let out = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.stdin.end(prompt);
+      p.on('close', () => resolve(out.trim().split('\n').map((l) => JSON.parse(l))));
+    });
+  try {
+    const first = await run(['--effort', 'high'], 'hello');
+    const thread = first.find((e) => e.type === 'thread.started').thread_id;
+    assert.equal(first.find((e) => e.type === 'item.completed').item.text, 'reply-1');
+    assert.ok(first.some((e) => e.type === 'turn.completed'));
+    assert.equal(seen[0].auth, 'Bearer sk-test');
+    assert.equal(seen[0].body.reasoning.effort, 'high');
+    const second = await run(['--thread', thread], 'again');
+    assert.equal(second.find((e) => e.type === 'item.completed').item.text, 'reply-2');
+    assert.equal(seen[1].body.input.length, 3);
+  } finally {
+    server.close();
   }
 });

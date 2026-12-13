@@ -106,7 +106,7 @@ function prepareJobSpecAndRecord({
         ? config.defaults[driver.id].quietReport
         : driver.id === 'codex' || driver.id === 'openai',
     permissions: effectivePermissions,
-    raw: Boolean(raw),
+    raw: Boolean(raw) || driver.id === 'openai',
     model: resolvedCfg.model,
     effort: resolvedCfg.effort,
     speed: resolvedCfg.speed || 'standard',

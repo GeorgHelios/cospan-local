@@ -784,7 +784,7 @@
     dot.style.background = openai.accent || '#10B981';
     const names = el('div');
     names.appendChild(el('div', 'cl-h-name', 'OpenAI API（独立 API 余额直连）'));
-    names.appendChild(el('div', 'cl-h-vendor', '与 Codex 订阅隔离，直接消耗 API 余额，完整保留读写代码与跑命令能力'));
+    names.appendChild(el('div', 'cl-h-vendor', '直连 OpenAI HTTP 接口，直接消耗 API 余额；无需 CLI，仅文本问答/审查，不改本地文件'));
     titleBox.append(dot, names);
 
     const rightBox = el('div', 'cl-header-actions');
@@ -794,7 +794,7 @@
         ? 'cl-pill-ok'
         : 'cl-pill-warn';
     const pillText = !openai.installed
-      ? '需 Codex CLI'
+      ? '无需 CLI'
       : openai.apiKeyConfigured
         ? '已就绪 · API Key'
         : '待填 API Key';

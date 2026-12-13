@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { cospanHomeDir, legacyTargetsFilePath, targetsFilePath } from './config.mjs';
 
 export {
@@ -166,7 +167,14 @@ function fallbackCandidates(spec, platform = process.platform) {
   return list;
 }
 
+const OPENAI_RUNNER_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'drivers',
+  'openai-http-runner.mjs'
+);
+
 export function resolveTargetBinary(targetId) {
+  if (targetId === 'openai') return OPENAI_RUNNER_PATH;
   const spec = CANDIDATE_SPECS[targetId];
   if (!spec) return null;
 

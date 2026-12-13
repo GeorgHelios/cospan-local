@@ -1,14 +1,10 @@
-import fs from 'node:fs';
+﻿import fs from 'node:fs';
 import path from 'node:path';
 import { cospanHomeDir } from './config.mjs';
 import { replaceFile } from './state-lock.mjs';
 
 export function secretsFilePath() {
   return path.join(cospanHomeDir(), 'secrets.json');
-}
-
-export function openAiCodexHomeDir() {
-  return path.join(cospanHomeDir(), 'codex-api-home');
 }
 
 export function maskApiKey(rawKey) {
@@ -70,34 +66,12 @@ export function getOpenAiSecretStatus() {
   };
 }
 
-export function syncIsolatedCodexApiHome(apiKey) {
-  const homeDir = openAiCodexHomeDir();
-  const authPath = path.join(homeDir, 'auth.json');
-  const trimmed = String(apiKey || '').trim();
-  if (!trimmed) {
-    try {
-      if (fs.existsSync(authPath)) fs.unlinkSync(authPath);
-    } catch {}
-    return homeDir;
-  }
-  fs.mkdirSync(homeDir, { recursive: true });
-  const tmp = `${authPath}.tmp-${process.pid}`;
-  const payload = {
-    auth_mode: 'apikey',
-    OPENAI_API_KEY: trimmed,
-  };
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  replaceFile(tmp, authPath);
-  return homeDir;
-}
-
 export function saveOpenAiApiKey(rawKey) {
   const key = String(rawKey || '').trim();
   const data = readSecretsRaw();
   if (!key) {
     delete data.openai;
     writeSecretsRaw(data);
-    syncIsolatedCodexApiHome('');
     return getOpenAiSecretStatus();
   }
   data.openai = {
@@ -105,7 +79,6 @@ export function saveOpenAiApiKey(rawKey) {
     updatedAt: new Date().toISOString(),
   };
   writeSecretsRaw(data);
-  syncIsolatedCodexApiHome(key);
   return getOpenAiSecretStatus();
 }
 
@@ -123,9 +96,7 @@ export function buildOpenAiApiChildEnv({ baseUrl = '' } = {}) {
       'OpenAI API key is not configured. Open the Cospan Local panel and enter your API key in the OpenAI API card.'
     );
   }
-  const isolatedHome = syncIsolatedCodexApiHome(apiKey);
   const env = { ...process.env };
-  env.CODEX_HOME = isolatedHome;
   env.OPENAI_API_KEY = apiKey;
   const cleanBaseUrl = String(baseUrl || '').trim();
   if (cleanBaseUrl) {
